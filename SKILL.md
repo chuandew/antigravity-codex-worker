@@ -2,7 +2,7 @@
 name: codex-worker
 description: >-
   Orchestrate local OpenAI Codex CLI (`codex exec`) as a sandboxed coding worker while you act as Architect and Code Reviewer.
-  Activate this skill whenever the user asks to design a plan/spec and delegate coding, refactoring, bug fixing, or secondary codebase research to Codex CLI / GPT CLI (e.g., "让 Codex 写代码", "设计方案派发给 Codex/GPT", "用架构师+Codex 模式", "delegate implementation to Codex").
+  Activate this skill whenever global coding-delegation rules apply (local core feature development, cross-file refactoring, low-level concurrency/IO/protocol bugfixes and unit tests) OR when the user explicitly asks to delegate coding/research to Codex CLI / GPT CLI (e.g., "让 Codex 写代码", "设计方案派发给 Codex/GPT", "用架构师+Codex 模式", "delegate implementation to Codex").
 ---
 
 # Codex Worker Orchestration & Review Skill
@@ -84,6 +84,7 @@ Optional flags supported by `run-codex.ps1` (and `--kebab-case` equivalents in `
      - Did Codex follow the exact architecture and interfaces?
      - Did it touch any forbidden files?
      - Are error handling, types, security, and edge cases properly handled?
+     - **High-Value Blindspot Check**: Explicitly verify (a) async/coroutine reentrancy and concurrent state races (e.g. re-entering an already-running async drain/reap), and (b) realistic production retry/backoff time windows and observability counter semantics (avoiding false-positive repair/error increments under benign concurrency).
      - **Anti-Bloat Check**: Reject unnecessary defensive boilerplate (redundant internal guards, speculative fallbacks, single-use over-abstraction, verbose narration comments) and request simplification in Stage 5 rework.
 3. **Run Independent Verification**: Run the project's test suite, typechecker, or linter yourself to confirm everything passes cleanly.
 
