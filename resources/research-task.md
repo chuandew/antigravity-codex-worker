@@ -10,7 +10,7 @@
 - **Mode**: Read-only (`--sandbox read-only`). Do NOT modify any files.
 
 ## 3. Expected Deliverable Format
-Provide a concise, evidence-backed report in your final response containing:
-1. **Direct Answers**: Concrete answers to each research question above.
+Begin your final response with a single status line — strictly `STATUS: DONE` or `STATUS: BLOCKED` (use `STATUS: BLOCKED` only if target paths are missing or required context cannot be verified in the workspace) — followed by a concise, evidence-backed report containing:
+1. **Direct Answers**: Concrete answers to each research question above (or exact blocker & missing context if `BLOCKED`).
 2. **Code Citations**: Exact relative file paths, symbol names, and line numbers supporting every finding.
 3. **Risks / Recommendations**: Potential pitfalls, coupling issues, or edge cases discovered.

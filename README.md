@@ -33,7 +33,10 @@ Antigravity (Gemini / Opus)           Workspace (.codex-tasks/)           OpenAI
 ### Key Features
 - **Zero Middleware**: Pure `SKILL.md` + native PowerShell / Bash wrappers over official `codex exec`.
 - **Per-Task Model & Thinking Effort Control**: Dynamically override `--model` (`-Model`) and `model_reasoning_effort` (`-ReasoningEffort`: `minimal` | `low` | `medium` | `high` | `xhigh` | `max` | `ultra`) per task without mutating `~/.codex/config.toml`.
-- **Clean Git Hygiene**: Automatically registers `.codex-tasks/` in local `.git/info/exclude` so task specs never pollute `git status` or modify your tracked `.gitignore`.
+- **Opt-In Git Worktree Isolation & Cleanup Gate**: Stay in-place by default (preserving build caches on heavy repos), or pass `--worktree-dir` / `--worktree-branch` for parallel write workers and A/B comparisons with a mandatory post-merge cleanup step.
+- **Early-Stop `STATUS: BLOCKED` Protocol**: Workers stop immediately and escalate contradictions or missing architectural decisions instead of guessing; clarifications resume the same session without consuming code-rework rounds.
+- **Structured Run Receipts & No Blind Retries**: Every run writes `<task-id>-meta.json` (status, exit code, PIDs, duration, summary status, and `git_state_changed` working-tree fingerprint — even on failures or interrupts) so interrupted runs are audited before retrying.
+- **Clean Git Hygiene**: Automatically registers `.codex-tasks/` in local Git `info/exclude` (for both standard repositories and linked worktrees) so task artifacts never pollute `git status` or tracked `.gitignore`.
 - **Session-Preserving Rework**: Failed acceptance gates resume the exact Codex session (`resume --last`) with file/line review feedback.
 
 ### Prerequisites
@@ -46,17 +49,17 @@ Antigravity (Gemini / Opus)           Workspace (.codex-tasks/)           OpenAI
 #### Option A: Global Install (Recommended — available in all projects)
 ```powershell
 # Windows (PowerShell)
-git clone https://github.com/lbc9168/antigravity-codex-worker.git "$HOME\.gemini\config\skills\codex-worker"
+git clone https://github.com/chuandew/antigravity-codex-worker.git "$HOME\.gemini\config\skills\codex-worker"
 ```
 ```bash
 # macOS / Linux
-git clone https://github.com/lbc9168/antigravity-codex-worker.git ~/.gemini/config/skills/codex-worker
+git clone https://github.com/chuandew/antigravity-codex-worker.git ~/.gemini/config/skills/codex-worker
 chmod +x ~/.gemini/config/skills/codex-worker/scripts/run-codex.sh
 ```
 
 #### Option B: Workspace-Only Install
 ```bash
-git clone https://github.com/lbc9168/antigravity-codex-worker.git .agents/skills/codex-worker
+git clone https://github.com/chuandew/antigravity-codex-worker.git .agents/skills/codex-worker
 ```
 
 ### Usage Examples
@@ -74,17 +77,19 @@ Start a new conversation in Antigravity and prompt naturally:
 
 1. **文件契约交接（防转义与乱码）**：主模型将架构设计、允许修改的文件边界、禁止事项（严禁自动 `git commit`）写入 `.codex-tasks/<id>-spec.md`，脚本通过 UTF-8 无 BOM 标准输入流喂给 `codex exec`，彻底规避 Windows/Shell 长文本参数截断与中文乱码问题。
 2. **双层安全边界**：Codex 自身运行在 `--sandbox workspace-write`（或只读调研 `read-only`）沙盒中；任务单自动写入本地 `.git/info/exclude`，不污染 `git status`，也不改动项目原本的 `.gitignore`。
-3. **客观验收关卡（Review Gate）**：主模型绝不轻信 Codex 的口头总结，而是亲自检查 `git diff` 并运行单测/类型检查；若不达标，自动通过 `-ResumeLast` 续接同一会话打回返工（最多 2 轮）。
-4. **按需指定模型与思考强度**：每次派发可单独指定 `-Model` 与 `-ReasoningEffort`（`low` / `medium` / `high` / `xhigh` / `max` / `ultra`），不影响 `~/.codex/config.toml` 默认配置。
+3. **客观验收关卡（Review Gate）**：主模型绝不轻信 Codex 的口头总结，先读结构化运行回执（`<task-id>-meta.json`，记录退出状态、耗时、summary 状态与工作树变更指纹 `git_state_changed`，异常退出禁止无脑重跑），再亲自检查 `git diff` 并运行单测/类型检查；若不达标，自动通过 `-ResumeLast` 续接同一会话打回返工（最多 2 轮）。
+4. **早停反问协议（`STATUS: BLOCKED`）**：Codex 发现 Spec 假设与真实代码矛盾、缺关键语义决策或需改范围外文件时立刻停手上报，不盲猜硬写；架构师裁决后用 `-ResumeLast` 续跑（独立计次，最多 2 轮澄清，不占用代码返工额度）。
+5. **可选 Worktree 隔离与并发纪律**：默认原地复用工作树（保住大型编译仓缓存）；确需多路并发写代码或 A/B 对比时，显式传入 `--worktree-dir` / `--worktree-branch` 隔离执行，验收合并后按门禁执行 `git worktree remove` + `prune` 回收。
+6. **按需指定模型与思考强度**：每次派发可单独指定 `-Model` 与 `-ReasoningEffort`（`low` / `medium` / `high` / `xhigh` / `max` / `ultra`），不影响 `~/.codex/config.toml` 默认配置。
 
 ### 快速安装（全局生效）
 ```powershell
 # Windows PowerShell
-git clone https://github.com/lbc9168/antigravity-codex-worker.git "$HOME\.gemini\config\skills\codex-worker"
+git clone https://github.com/chuandew/antigravity-codex-worker.git "$HOME\.gemini\config\skills\codex-worker"
 ```
 ```bash
 # macOS / Linux
-git clone https://github.com/lbc9168/antigravity-codex-worker.git ~/.gemini/config/skills/codex-worker
+git clone https://github.com/chuandew/antigravity-codex-worker.git ~/.gemini/config/skills/codex-worker
 chmod +x ~/.gemini/config/skills/codex-worker/scripts/run-codex.sh
 ```
 
@@ -111,4 +116,4 @@ codex-worker/
 ```
 
 ## Credits
- Delegation lifecycle inspired by [khanhbkqt/spawn-agent](https://github.com/khanhbkqt/spawn-agent), redesigned natively for Google Antigravity + modern `codex exec` workflows.
+Forked and extended from [lbc9168/antigravity-codex-worker](https://github.com/lbc9168/antigravity-codex-worker), with delegation lifecycle originally inspired by [khanhbkqt/spawn-agent](https://github.com/khanhbkqt/spawn-agent), redesigned natively for Google Antigravity + modern `codex exec` workflows.

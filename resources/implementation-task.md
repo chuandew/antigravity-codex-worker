@@ -10,8 +10,10 @@
   - `path/to/reference_file`
 - **Strict Constraints (Forbidden Actions)**:
   - Do NOT modify files outside the allowed scope above unless strictly required for compilation (if so, document why in your summary).
-  - Do NOT run `git commit`, `git push`, `git reset --hard`, or `git checkout --`. Leave all edits unstaged in the working tree for architectural review.
+  - Do NOT run `git commit`, `git push`, `git reset --hard`, `git checkout --`, or create/remove Git worktrees or branches. Leave all edits unstaged in the working tree for architectural review.
   - Do NOT touch `.codex-tasks/`.
+  - **Early-Stop on Blockers (`STATUS: BLOCKED`)**:
+    - Do NOT guess or hack around a real blocker. Stop immediately and report `STATUS: BLOCKED` if: (a) a spec assumption contradicts the actual codebase, (b) an unresolved design/semantic choice with multiple valid options is not decided here, or (c) finishing requires editing files outside the allowed scope above.
   - **No Over-Defensive Coding**:
     - Validate inputs ONLY at system boundaries (API/CLI/external I/O); trust internal function contracts and static types — do NOT add redundant null/type checks inside internal helpers.
     - Prefer fail-fast over silent fallbacks or speculative `try/catch` blocks.
@@ -31,7 +33,13 @@ Run the following command(s) inside the workspace before finishing and fix any e
 ```
 
 ## 5. Required Final Summary Format
-In your final response message, provide a structured report with:
-1. **Changed Files**: List of every created/modified file and a 1-line summary of each change.
-2. **Verification Output**: Exact command(s) run and pass/fail status.
-3. **Deviations / Risks**: Any assumptions made or edge cases requiring the architect's attention.
+Begin your final response with a single status line — strictly `STATUS: DONE` or `STATUS: BLOCKED` — followed by:
+
+- **If `STATUS: DONE`**:
+  1. **Changed Files**: List of every created/modified file and a 1-line summary of each change.
+  2. **Verification Output**: Exact command(s) run and pass/fail status.
+  3. **Deviations / Risks**: Any assumptions made or edge cases requiring the architect's attention.
+- **If `STATUS: BLOCKED`**:
+  1. **Blocker & Evidence**: Exact contradiction, missing decision, or scope conflict with file paths and line numbers.
+  2. **Candidate Options**: 2–3 concrete options for the architect to choose from.
+  3. **Working-Tree State**: Confirm whether the workspace is clean or list any files already modified.
