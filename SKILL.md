@@ -27,9 +27,9 @@ When this skill is active, operate strictly in an **Architect + Worker + Reviewe
 3. **If NOT a Git repo**:
    - Ask the user whether to initialize local Git first (`git init -b main`, `git add .`, `git commit -m "chore: initial baseline"` — **recommended**), or pass `-SkipGitCheck` / `--skip-git-check` if they explicitly prefer running without Git.
 
-### Workspace Isolation Mode (Optional Git Worktree)
-- **Default (`in-place`)**: Reuse the current working tree. Keep this default for single tasks and heavy compiled repositories (e.g., C++/Rust) so incremental build caches are preserved.
-- **Isolated Worktree (Opt-in)**: Use `-WorktreeDir` / `--worktree-dir` + `-WorktreeBranch` / `--worktree-branch` **only** when (a) running parallel write workers, (b) comparing A/B implementations, or (c) keeping the main working tree untouched. Note that a new worktree checks out a committed Git ref (`-BaseRef`, default `HEAD`) and will **not** include uncommitted edits from the source working tree — commit or stash any prerequisite changes first.
+### Workspace Isolation Mode & Parallel Scaling (1 / 2 / 3 / 5 Workers)
+- **1 Worker (`in-place`)**: Reuse the current working tree for small, single-module, or tightly coupled changes — and for heavy compiled repositories (e.g., C++/Rust) where preserving one incremental build cache beats parallelism.
+- **2 / 3 / 5 Workers (Isolated Worktrees)**: Actively decompose multi-module work into **2** (dual-module split, e.g. server + client or core + Raft), **3** (medium multi-module features/refactors), or **5** (large cross-package milestones/parity epics) disjoint file-ownership slices, assigning each write worker its own `-WorktreeDir` / `--worktree-dir` + `-WorktreeBranch` / `--worktree-branch` (also use worktree mode for A/B comparisons or keeping the main tree untouched). Note that a new worktree checks out a committed Git ref (`-BaseRef`, default `HEAD`) and will **not** include uncommitted edits from the source working tree — commit or stash prerequisite interface/baseline changes first.
 - **Directory Hygiene**: Place temporary worktrees in an isolated/hidden sibling or dedicated temp directory (e.g., `<parent>/.worktrees/<task-id>`) rather than cluttering top-level project folders, and always honor any repository/user workspace directory rules.
 - **Keep Task Artifacts in Source Repo**: In worktree mode, always store `<task-id>-spec.md`, `-summary.md`, and `-meta.json` under the **source repository's** `<workspace>/.codex-tasks/` (not inside the temporary worktree). Because `.codex-tasks/` is excluded via `info/exclude`, `git worktree remove` deletes ignored files inside the worktree — keeping artifacts in the source repo preserves audit receipts after cleanup.
 - **Hard Boundary**: Never let Codex create, switch, or delete Git worktrees or branches itself.
@@ -91,9 +91,14 @@ Optional flags supported by `run-codex.ps1` (and `--kebab-case` equivalents in `
 - `-SkipGitCheck` (`--skip-git-check`): Allows execution outside a Git repository when explicitly requested (cannot be combined with `-WorktreeDir`).
 - `-Image "<file-path>"` (`--image`): Attaches reference screenshot/mockup file(s) to the prompt.
 
-#### Parallel Dispatch Rules
-- Multiple **read-only** tasks (`read-only` sandbox) may run concurrently in the same workspace using distinct `<task-id>` spec/summary/meta filenames; do **not** use `-ResumeLast` / `--resume-last` across concurrent same-directory read-only tasks (they share the same cwd session pool).
-- Multiple **write** tasks (`workspace-write` / `danger-full-access`) MUST NOT share a working tree. Assign each write worker its own `-WorktreeDir` + `-WorktreeBranch` (which also keeps `-ResumeLast` sessions isolated per directory), then review all outcomes together before reporting to the user.
+#### Parallel Dispatch Rules (1 / 2 / 3 / 5 Fan-Out / Fan-In)
+- **Read-only concurrency**: Multiple **read-only** tasks (`read-only` sandbox) may run concurrently in the same workspace using distinct `<task-id>` spec/summary/meta filenames; do **not** use `-ResumeLast` / `--resume-last` across concurrent same-directory read-only tasks (they share the same cwd session pool).
+- **Write concurrency**: Multiple **write** tasks (`workspace-write` / `danger-full-access`) MUST NOT share a working tree. Choose **1** (single coupled slice, in-place), **2** (2 disjoint slices), **3** (3 disjoint slices), or **5** (4–5 disjoint slices across a large milestone), giving each write worker its own `-WorktreeDir` + `-WorktreeBranch` (keeping `-ResumeLast` sessions isolated per directory).
+- **Slice sizing & effort calibration**: Keep each worker focused on 1–3 cohesive capabilities (target ~3–6 min per slice) rather than packing 5–7 features into one monolithic `high`-effort spec. Use `medium` for straightforward RPC/wiring/CRUD/tests and reserve `high`/`xhigh` for complex concurrency, consensus, locking, or protocol state machines.
+- **Fan-Out / Fan-In contract**:
+  1. Freeze shared types, interfaces, and wire/error codes upfront in Stage 1/2 (commit the baseline if needed) and assign **strictly disjoint file ownership** across parallel specs so merges stay conflict-free.
+  2. Inside each parallel worktree, instruct Codex to run **targeted package tests** for its own slice (avoiding 3–5 concurrent full-repo test suites competing for CPU or fixed test ports).
+  3. Review every completed worktree independently (Stage 4), integrate approved slices sequentially onto the target branch, run **one** full-repo verification suite (`vet` / `-race` tests / build), and immediately clean up all temporary worktrees (`git worktree remove` + `git worktree prune`).
 
 ### Stage 4: REVIEW (Strict Independent Acceptance)
 **Never trust Codex's summary at face value.** Perform all checks yourself (in Standard Sandbox Mode):
