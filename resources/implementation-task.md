@@ -9,7 +9,7 @@
 - **Read-Only Reference Files** (inspect for types/conventions, do NOT modify):
   - `path/to/reference_file`
 - **Strict Constraints (Forbidden Actions)**:
-  - Do NOT modify files outside the allowed scope above unless strictly required for compilation (if so, document why in your summary).
+  - Do NOT modify files outside the allowed scope above under any circumstances (even if needed for compilation — stop immediately and report `STATUS: BLOCKED` so the architect can update shared contracts or expand scope without breaking parallel file ownership).
   - Do NOT run `git commit`, `git push`, `git reset --hard`, `git checkout --`, or create/remove Git worktrees or branches. Leave all edits unstaged in the working tree for architectural review.
   - Do NOT touch `.codex-tasks/`.
   - **Early-Stop on Blockers (`STATUS: BLOCKED`)**:
@@ -27,7 +27,7 @@
 3. **Edge Cases & Error Handling**: ...
 
 ## 4. Self-Verification Requirements
-Run the following command(s) inside the workspace before finishing and fix any errors introduced by your changes:
+Run the following targeted command(s) inside the workspace before finishing and fix any errors introduced by your changes (in parallel worktree mode, run only the targeted package/module tests for this slice — full-repo verification runs once after Fan-In):
 ```text
 {{VERIFY_COMMANDS}}
 ```

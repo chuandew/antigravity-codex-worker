@@ -15,28 +15,29 @@ Different frontier models excel at different stages of software engineering. `an
 2. **COMPOSE** — Antigravity writes a structured specification file (`.codex-tasks/<id>-spec.md`) using strict scope templates.
 3. **SPAWN** — `run-codex.ps1` (Windows) or `run-codex.sh` (macOS/Linux) pipes the spec via UTF-8 `stdin` into `codex exec --sandbox workspace-write` (avoiding shell-quoting truncation or encoding issues) and captures Codex's report via `--output-last-message`.
 4. **REVIEW** — Antigravity independently inspects `git status`, line-by-line `git diff`, and runs local test/build suites in its own sandbox rather than trusting the worker's summary blindly.
-5. **VERDICT** — Approves changes or triggers up to 2 targeted rework rounds via `codex exec resume --last`.
+5. **VERDICT** — Approves and integrates changes (keeping the target tree uncommitted for final `git commit`), resolves `STATUS: BLOCKED` clarifications (up to 2 rounds), or triggers up to 2 targeted rework rounds via `codex exec resume --last`.
 
 ```text
 Antigravity (Gemini / Opus)           Workspace (.codex-tasks/)           OpenAI Codex CLI
 ───────────────────────────           ─────────────────────────           ────────────────
 1. Architecture & Spec Design  ────>  001-feature-spec.md
 2. Invoke run-codex.ps1/.sh    ────   UTF-8 stdin pipe   ──────────────>  codex exec (workspace-write)
-                                                                            ├─ Edits files in workspace
-                                      001-feature-summary.md <── (-o) ──    └─ Writes structured summary
+   (1 in-place or 2/3/5 worktrees)                                          ├─ Edits files in workspace/wt
+                                      001-feature-summary.md <── (-o) ──    └─ Writes DONE / BLOCKED summary
+                                      001-feature-meta.json  <── receipt
 3. Independent Review Gate:
-   ├─ Read summary + inspect `git diff`
-   ├─ Run tests / typecheck / linter
-   └─ Pass -> Report to user | Fail -> `codex exec resume --last` rework
+   ├─ Read meta receipt + summary + inspect `git diff HEAD` & untracked files
+   ├─ Run targeted / full-repo tests & linter
+   └─ Pass -> Fan-In apply & cleanup | BLOCKED -> clarify resume | Fail -> rework resume
 ```
 
 ### Key Features
 - **Zero Middleware**: Pure `SKILL.md` + native PowerShell / Bash wrappers over official `codex exec`.
 - **Per-Task Model & Thinking Effort Control**: Dynamically override `--model` (`-Model`) and `model_reasoning_effort` (`-ReasoningEffort`: `minimal` | `low` | `medium` | `high` | `xhigh` | `max` | `ultra`) per task without mutating `~/.codex/config.toml`.
-- **Opt-In Git Worktree Isolation & Cleanup Gate**: Stay in-place by default (preserving build caches on heavy repos), or pass `--worktree-dir` / `--worktree-branch` for parallel write workers and A/B comparisons with a mandatory post-merge cleanup step.
-- **Early-Stop `STATUS: BLOCKED` Protocol**: Workers stop immediately and escalate contradictions or missing architectural decisions instead of guessing; clarifications resume the same session without consuming code-rework rounds.
-- **Structured Run Receipts & No Blind Retries**: Every run writes `<task-id>-meta.json` (status, exit code, PIDs, duration, summary status, and `git_state_changed` working-tree fingerprint — even on failures or interrupts) so interrupted runs are audited before retrying.
-- **Clean Git Hygiene**: Automatically registers `.codex-tasks/` in local Git `info/exclude` (for both standard repositories and linked worktrees) so task artifacts never pollute `git status` or tracked `.gitignore`.
+- **1 / 2 / 3 / 5 Parallel Worktree Scaling & Option (A) Fan-In**: Stay in-place (`1` worker) for coupled tasks or heavy compiled repos, or fan out `2 / 3 / 5` disjoint slices across all-isolated Git worktrees (with repo-level setup locking, per-worktree write locks, strict ownership validation, and rollback of newly created branches on setup failure). Approved slices integrate via patch onto the clean target tree (leaving it uncommitted for your final `git commit`), followed by one full-repo verification pass and automatic worktree + ephemeral branch cleanup.
+- **Early-Stop `STATUS: BLOCKED` Protocol**: Workers stop immediately and escalate contradictions, missing architectural decisions, or any out-of-scope file requirement instead of guessing; clarifications resume the same session with distinct summary receipts without consuming code-rework rounds.
+- **Structured Run Receipts & Watertight Fingerprints**: Every run past CLI validation (including setup failures, completion, errors, and bounded process-group interrupts) atomically writes `<task-id>-meta.json` with status, exit code, launcher & real Codex PIDs, duration, summary status, `git_head_before/after`, and a full working-tree fingerprint covering tracked diffs, staged diffs, `HEAD`, and untracked file contents/modes.
+- **Clean Git Hygiene**: Safely registers `.codex-tasks/` in local Git `info/exclude` under a repo lock (skipping `--skip-git-check` and tolerating CRLF) so task artifacts never pollute `git status` or tracked `.gitignore`.
 - **Session-Preserving Rework**: Failed acceptance gates resume the exact Codex session (`resume --last`) with file/line review feedback.
 
 ### Prerequisites
@@ -77,10 +78,10 @@ Start a new conversation in Antigravity and prompt naturally:
 
 1. **文件契约交接（防转义与乱码）**：主模型将架构设计、允许修改的文件边界、禁止事项（严禁自动 `git commit`）写入 `.codex-tasks/<id>-spec.md`，脚本通过 UTF-8 无 BOM 标准输入流喂给 `codex exec`，彻底规避 Windows/Shell 长文本参数截断与中文乱码问题。
 2. **双层安全边界**：Codex 自身运行在 `--sandbox workspace-write`（或只读调研 `read-only`）沙盒中；任务单自动写入本地 `.git/info/exclude`，不污染 `git status`，也不改动项目原本的 `.gitignore`。
-3. **客观验收关卡（Review Gate）**：主模型绝不轻信 Codex 的口头总结，先读结构化运行回执（`<task-id>-meta.json`，记录退出状态、耗时、summary 状态与工作树变更指纹 `git_state_changed`，异常退出禁止无脑重跑），再亲自检查 `git diff` 并运行单测/类型检查；若不达标，自动通过 `-ResumeLast` 续接同一会话打回返工（最多 2 轮）。
-4. **早停反问协议（`STATUS: BLOCKED`）**：Codex 发现 Spec 假设与真实代码矛盾、缺关键语义决策或需改范围外文件时立刻停手上报，不盲猜硬写；架构师裁决后用 `-ResumeLast` 续跑（独立计次，最多 2 轮澄清，不占用代码返工额度）。
-5. **可选 Worktree 隔离与并发纪律**：默认原地复用工作树（保住大型编译仓缓存）；确需多路并发写代码或 A/B 对比时，显式传入 `--worktree-dir` / `--worktree-branch` 隔离执行，验收合并后按门禁执行 `git worktree remove` + `prune` 回收。
-6. **按需指定模型与思考强度**：每次派发可单独指定 `-Model` 与 `-ReasoningEffort`（`low` / `medium` / `high` / `xhigh` / `max` / `ultra`），不影响 `~/.codex/config.toml` 默认配置。
+3. **客观验收关卡（Review Gate）**：主模型绝不轻信 Codex 的口头总结，先读原子落盘的结构化运行回执（`<task-id>-meta.json`，通过参数校验后的每次运行均落盘，含退出状态、真实 `codex_pid`、`git_head_before/after`、摘要状态及覆盖暂存/未暂存/未跟踪文件内容的 `git_state_changed` 指纹；异常退出禁止盲目重跑），再亲自检查 `git diff HEAD`、未跟踪文件并运行测试；若不达标，自动通过 `-ResumeLast` 续接同一会话打回返工（最多 2 轮）。
+4. **早停反问协议（`STATUS: BLOCKED`）**：Codex 发现 Spec 假设与真实代码矛盾、缺关键语义决策或需改范围外文件（即使为了编译）时立刻停手上报，不盲猜硬写；架构师裁决后用 `-ResumeLast` + 独立澄清 summary 路径续跑（独立计次，最多 2 轮澄清，不占用代码返工额度）。
+5. **1 / 2 / 3 / 5 并行 Worktree 拆分与方案 (A) Fan-In 闭环**：单模块强耦合或重型编译仓（如 C++/Rust）走 `1` 路原地复用缓存；跨模块任务按无交集文件集合主动拆 `2 / 3 / 5` 路全员独立 worktree 并行（脚本内置仓库级 setup 锁、单树写互斥锁、worktree 归属校验与失败分支回滚）。所有切片独立审过后以 patch 方式集成回干净目标工作区（保持未提交供你最终 `git commit`），跑一次全仓验收后再自动清理全部临时 worktree 与临时分支。
+6. **按需指定模型与思考强度**：每次派发可单独指定 `-Model` 与 `-ReasoningEffort`（`minimal` / `low` / `medium` / `high` / `xhigh` / `max` / `ultra`），不影响 `~/.codex/config.toml` 默认配置。
 
 ### 快速安装（全局生效）
 ```powershell
@@ -112,6 +113,8 @@ codex-worker/
 │   ├── implementation-task.md      # Feature & refactoring spec template
 │   ├── bugfix-task.md              # Root-cause & surgical bugfix template
 │   └── research-task.md            # Read-only audit & exploration template
+├── tests/
+│   └── test-run-codex.sh           # Offline regression suite (mock codex)
 └── LICENSE                         # MIT License
 ```
 

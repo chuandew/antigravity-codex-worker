@@ -16,12 +16,10 @@ param(
 
     [string]$BaseRef = "HEAD",
 
-    [ValidateSet("read-only", "workspace-write", "danger-full-access")]
     [string]$Sandbox = "workspace-write",
 
     [string]$Model = "",
 
-    [ValidateSet("", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")]
     [string]$ReasoningEffort = "",
 
     [switch]$ResumeLast,
@@ -32,370 +30,534 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$baseRefExplicit = $PSBoundParameters.ContainsKey("BaseRef")
+$branchExplicit = $PSBoundParameters.ContainsKey("WorktreeBranch")
+$utf8NoBom = [Text.UTF8Encoding]::new($false)
+$windows = [IO.Path]::DirectorySeparatorChar -eq '\'
+$mac = -not $windows -and [Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([Runtime.InteropServices.OSPlatform]::OSX)
+$pathComparison = if ($windows -or $mac) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+$gitCmd = if (-not $SkipGitCheck) { Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 }
 
-# Ensure clean UTF-8 (no BOM) for both stdin piping to native binaries and console output
-$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
-$OutputEncoding = $utf8NoBom
-[Console]::InputEncoding  = $utf8NoBom
-[Console]::OutputEncoding = $utf8NoBom
-
-function Write-Err([string]$Message) {
-    [Console]::Error.WriteLine($Message)
-}
-
-if ($WorktreeDir -and $SkipGitCheck) {
-    Write-Err "[CODEX-WORKER] -WorktreeDir cannot be combined with -SkipGitCheck."
-    exit 2
-}
-
-# 1. Resolve Codex CLI executable
-$codexExe = $null
-$cmd = Get-Command codex -ErrorAction SilentlyContinue
-if ($cmd) {
-    $codexExe = $cmd.Source
-}
-if (-not $codexExe) {
-    $candidates = @(
-        (Join-Path $env:LOCALAPPDATA "Programs\OpenAI\Codex\bin\codex.exe"),
-        (Join-Path $HOME ".codex\packages\standalone\current\bin\codex.exe"),
-        (Join-Path $env:APPDATA "npm\codex.cmd")
-    )
-    foreach ($candidate in $candidates) {
-        if ($candidate -and (Test-Path -LiteralPath $candidate)) {
-            $codexExe = $candidate
-            break
+function Get-LinkTarget([IO.FileSystemInfo]$Info) {
+    if ($Info.Attributes -ne -1 -and ($Info.Attributes -band [IO.FileAttributes]::Directory)) {
+        $Info = [IO.DirectoryInfo]::new($Info.FullName)
+    }
+    if ($Info.PSObject.Properties['LinkTarget']) {
+        if (-not [string]::IsNullOrEmpty($Info.LinkTarget)) { return $Info.LinkTarget }
+    } elseif ($Info.Attributes -ne -1 -and ($Info.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        # Windows PowerShell exposes LinkType and Target through its FileSystemInfo adapter.
+        $link = $Info.LinkType -in 'SymbolicLink', 'Junction'
+        if ($link -or -not $PSCmdlet.Stopping) {
+            $target = @($Info.Target)[0]
+            if ($target) { return $target }
+            if ($link) { throw "Cannot resolve link: $($Info.FullName)" }
         }
     }
 }
-if (-not $codexExe) {
-    Write-Err "[CODEX-WORKER] Could not locate codex executable. Ensure OpenAI Codex CLI is installed."
-    exit 127
+
+function Get-PhysicalPath([string]$Path, [int]$Depth = 0, [switch]$WorktreeRoot) {
+    if ($Depth -gt 40) { throw "Symlink loop or path too deep: $Path" }
+    if (-not [IO.Path]::IsPathRooted($Path)) {
+        $Path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    }
+    $full = [IO.Path]::GetFullPath($Path)
+    if ([IO.Path]::GetPathRoot($full) -eq $full) { return $full }
+    $full = $full.TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
+    $parent = [IO.Path]::GetDirectoryName($full)
+    $parent = Get-PhysicalPath $parent ($Depth + 1)
+    $physical = [IO.Path]::Combine($parent, [IO.Path]::GetFileName($full))
+    $target = Get-LinkTarget ([IO.FileInfo]::new($physical))
+    if ($target) {
+        $target = [IO.Path]::Combine($parent, $target)
+        if ($WorktreeRoot -and -not [IO.Directory]::Exists($target)) { throw "Invalid linked worktree directory: $physical" }
+        return Get-PhysicalPath $target ($Depth + 1) -WorktreeRoot:$WorktreeRoot
+    }
+    return $physical
 }
 
-# 2. Validate source paths
-$SourceWorkDir = [System.IO.Path]::GetFullPath($WorkDir)
-$SpecFile      = [System.IO.Path]::GetFullPath($SpecFile)
-
-if (-not (Test-Path -LiteralPath $SourceWorkDir -PathType Container)) {
-    Write-Err "[CODEX-WORKER] WorkDir does not exist: $SourceWorkDir"
-    exit 2
-}
-if (-not (Test-Path -LiteralPath $SpecFile -PathType Leaf)) {
-    Write-Err "[CODEX-WORKER] SpecFile does not exist: $SpecFile"
-    exit 2
+function Test-InWorktree([string]$Path) {
+    $prefix = $WorktreeDir.TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
+    return $Path.Equals($WorktreeDir, $pathComparison) -or $Path.StartsWith($prefix, $pathComparison)
 }
 
-$specContent = Get-Content -LiteralPath $SpecFile -Raw -Encoding UTF8
-if ([string]::IsNullOrWhiteSpace($specContent)) {
-    Write-Err "[CODEX-WORKER] SpecFile is empty: $SpecFile"
-    exit 2
+# ProcessStartInfo.Arguments uses the native argv quoting convention on .NET Framework.
+function Join-NativeArguments([string[]]$Values) {
+    $quoted = foreach ($value in $Values) {
+        '"' + (($value -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"'
+    }
+    return $quoted -join ' '
 }
 
-$gitCmd = Get-Command git -ErrorAction SilentlyContinue
-
-function Invoke-GitQuiet([string]$Dir, [string[]]$GitArgs) {
-    $prev = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
+function Invoke-Git([string]$Dir, [string[]]$GitArgs, [switch]$Probe, [switch]$Binary) {
+    $info = [Diagnostics.ProcessStartInfo]::new()
+    $info.FileName = $gitCmd.Source
+    $info.WorkingDirectory = $Dir
+    $info.Arguments = Join-NativeArguments $GitArgs
+    $info.UseShellExecute = $false
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $process = [Diagnostics.Process]::Start($info)
+    $buffer = [IO.MemoryStream]::new()
     try {
-        $out = & $gitCmd.Source -C $Dir @GitArgs 2>$null
-        return [pscustomobject]@{
-            ExitCode = $LASTEXITCODE
-            Output   = $out
-        }
-    }
-    finally {
-        $ErrorActionPreference = $prev
-    }
-}
-
-# 3. Optional isolated Git worktree setup
-$ExecWorkDir          = $SourceWorkDir
-$worktreeMode         = $false
-$worktreeCreated      = $false
-$activeWorktreeBranch = ""
-$codexStarted         = $false
-
-if ($WorktreeDir) {
-    if (-not $gitCmd) {
-        Write-Err "[CODEX-WORKER] git is required for -WorktreeDir."
-        exit 2
-    }
-    if ((Invoke-GitQuiet $SourceWorkDir @("rev-parse", "--is-inside-work-tree")).ExitCode -ne 0) {
-        Write-Err "[CODEX-WORKER] -WorkDir is not a Git repository: $SourceWorkDir"
-        exit 2
-    }
-    if ((Invoke-GitQuiet $SourceWorkDir @("rev-parse", "--verify", "HEAD")).ExitCode -ne 0) {
-        Write-Err "[CODEX-WORKER] Repository has no commits yet; create an initial commit before using -WorktreeDir."
-        exit 2
-    }
-
-    $WorktreeDir = [System.IO.Path]::GetFullPath($WorktreeDir)
-    $wtParent = Split-Path -Parent $WorktreeDir
-    if ($wtParent -and -not (Test-Path -LiteralPath $wtParent)) {
-        New-Item -ItemType Directory -Path $wtParent -Force | Out-Null
-    }
-    $worktreeMode = $true
-
-    if (Test-Path -LiteralPath $WorktreeDir) {
-        $dotGitPath = Join-Path $WorktreeDir ".git"
-        $isValidWt = (Test-Path -LiteralPath $WorktreeDir -PathType Container) -and (Test-Path -LiteralPath $dotGitPath)
-        if ($isValidWt) {
-            $isValidWt = ((Invoke-GitQuiet $WorktreeDir @("rev-parse", "--is-inside-work-tree")).ExitCode -eq 0)
-        }
-        if (-not $isValidWt) {
-            Write-Err "[CODEX-WORKER] Existing -WorktreeDir is not a valid Git worktree: $WorktreeDir"
-            exit 2
-        }
-        $existingBranch = ((Invoke-GitQuiet $WorktreeDir @("branch", "--show-current")).Output | Out-String).Trim()
-        if ($WorktreeBranch -and ($existingBranch -ne $WorktreeBranch)) {
-            $shownBranch = if ($existingBranch) { $existingBranch } else { "(detached)" }
-            Write-Err "[CODEX-WORKER] Existing worktree is on branch '$shownBranch', expected '$WorktreeBranch': $WorktreeDir"
-            exit 2
-        }
-        $activeWorktreeBranch = if ($existingBranch) { $existingBranch } else { $WorktreeBranch }
-    } else {
-        if (-not $WorktreeBranch) {
-            Write-Err "[CODEX-WORKER] -WorktreeBranch is required when creating a new -WorktreeDir."
-            exit 2
-        }
-        $srcDirtyProbe = Invoke-GitQuiet $SourceWorkDir @("status", "--porcelain")
-        $srcDirtyCount = @($srcDirtyProbe.Output | Where-Object { $_ -ne "" }).Count
-        if ($srcDirtyCount -gt 0) {
-            Write-Err "[CODEX-WORKER] Warning: source repo has $srcDirtyCount uncommitted change(s); new worktree checks out committed ref without them."
-        }
-        if ((Invoke-GitQuiet $SourceWorkDir @("show-ref", "--verify", "--quiet", "refs/heads/$WorktreeBranch")).ExitCode -eq 0) {
-            & $gitCmd.Source -C $SourceWorkDir worktree add $WorktreeDir $WorktreeBranch
-        } else {
-            & $gitCmd.Source -C $SourceWorkDir worktree add -b $WorktreeBranch $WorktreeDir $BaseRef
-        }
-        if ($LASTEXITCODE -ne 0) {
-            $wtExit = $LASTEXITCODE
-            Write-Err "[CODEX-WORKER] Failed to create git worktree at: $WorktreeDir"
-            exit $wtExit
-        }
-        $worktreeCreated = $true
-        $activeWorktreeBranch = $WorktreeBranch
-    }
-    $ExecWorkDir = $WorktreeDir
-}
-
-# 4. Prepare SummaryFile, MetaFile, and info/exclude (roll back newly created worktree if setup fails)
-try {
-    $SummaryFile = [System.IO.Path]::GetFullPath($SummaryFile)
-    $summaryDir = Split-Path -Parent $SummaryFile
-    if ($summaryDir -and -not (Test-Path -LiteralPath $summaryDir)) {
-        New-Item -ItemType Directory -Path $summaryDir -Force | Out-Null
-    }
-    if (Test-Path -LiteralPath $SummaryFile) {
-        Remove-Item -LiteralPath $SummaryFile -Force
-    }
-
-    if (-not $MetaFile) {
-        if ($SummaryFile.EndsWith("-summary.md")) {
-            $MetaFile = $SummaryFile.Substring(0, $SummaryFile.Length - "-summary.md".Length) + "-meta.json"
-        } else {
-            $MetaFile = "$SummaryFile.meta.json"
-        }
-    }
-    $MetaFile = [System.IO.Path]::GetFullPath($MetaFile)
-    $metaDir = Split-Path -Parent $MetaFile
-    if ($metaDir -and -not (Test-Path -LiteralPath $metaDir)) {
-        New-Item -ItemType Directory -Path $metaDir -Force | Out-Null
-    }
-    if (Test-Path -LiteralPath $MetaFile) {
-        Remove-Item -LiteralPath $MetaFile -Force
-    }
-
-    # Auto-register .codex-tasks/ in local Git info/exclude (works for both standard repos and linked worktrees)
-    if ($gitCmd) {
-        $excludeProbe = Invoke-GitQuiet $ExecWorkDir @("rev-parse", "--git-path", "info/exclude")
-        $excludeRel = ($excludeProbe.Output | Out-String).Trim()
-        if ($excludeProbe.ExitCode -eq 0 -and $excludeRel) {
-            $excludeFile = if ([System.IO.Path]::IsPathRooted($excludeRel)) {
-                $excludeRel
-            } else {
-                [System.IO.Path]::GetFullPath((Join-Path $ExecWorkDir $excludeRel))
-            }
-            $excludeDir = Split-Path -Parent $excludeFile
-            if ($excludeDir -and -not (Test-Path -LiteralPath $excludeDir)) {
-                New-Item -ItemType Directory -Path $excludeDir -Force | Out-Null
-            }
-            if (-not (Test-Path -LiteralPath $excludeFile -PathType Leaf)) {
-                New-Item -ItemType File -Path $excludeFile -Force | Out-Null
-            }
-            $existing = Get-Content -LiteralPath $excludeFile -Encoding UTF8 -ErrorAction SilentlyContinue
-            if ($existing -notcontains ".codex-tasks/") {
-                Add-Content -LiteralPath $excludeFile -Value "`n# Antigravity codex-worker task artifacts`n.codex-tasks/" -Encoding UTF8
-            }
-        }
+        $errTask = $process.StandardError.ReadToEndAsync()
+        $process.StandardOutput.BaseStream.CopyTo($buffer)
+        $process.WaitForExit()
+        $errorText = $errTask.GetAwaiter().GetResult()
+        $code = $process.ExitCode
+        if ($code -ne 0 -and -not $Probe) { throw "git $GitArgs failed ($code): $errorText" }
+        if ($Binary) { return [Convert]::ToBase64String($buffer.ToArray()) }
+        $output = $utf8NoBom.GetString($buffer.ToArray()).TrimEnd([char]10, [char]13)
+        if ($Probe) { return [pscustomobject]@{ Code = $code; Output = $output } }
+        return $output
+    } finally {
+        $buffer.Dispose()
+        $process.Dispose()
     }
 }
-catch {
-    if ($worktreeCreated -and -not $codexStarted -and $WorktreeDir) {
-        Write-Err "[CODEX-WORKER] Setup failed before Codex launch; removing newly created worktree: $WorktreeDir"
-        [void](Invoke-GitQuiet $SourceWorkDir @("worktree", "remove", "--force", $WorktreeDir))
+
+function Get-GitDirectory([string]$Dir, [string]$Option) {
+    $path = Invoke-Git $Dir @('rev-parse', $Option)
+    return Get-PhysicalPath ([IO.Path]::Combine($Dir, $path))
+}
+
+function Test-Repo([string]$Dir) {
+    if (-not $gitCmd -or -not [IO.Directory]::Exists($Dir)) { return $false }
+    $probe = Invoke-Git $Dir @('rev-parse', '--is-inside-work-tree') -Probe
+    return $probe.Code -eq 0 -and $probe.Output -eq 'true'
+}
+
+function Assert-UntrackedOutputs([string]$Dir) {
+    $root = Get-GitDirectory $Dir '--show-toplevel'
+    $prefix = $root.TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
+    $ignoreCase = $windows -or (Invoke-Git $Dir @('config', '--bool', 'core.ignorecase') -Probe).Output -eq 'true'
+    if ($ignoreCase) { $script:pathComparison = [StringComparison]::OrdinalIgnoreCase }
+    foreach ($path in $MetaFile, $SummaryFile) {
+        if ($path.StartsWith($prefix, $pathComparison)) {
+            $relative = $path.Substring($prefix.Length).Replace([IO.Path]::DirectorySeparatorChar, [char]'/')
+            $pathspec = if ($ignoreCase) { ":(icase,literal)$relative" } else { ":(literal)$relative" }
+            if (Invoke-Git $root @('ls-files', '--', $pathspec)) {
+                if ($path.Equals($MetaFile, $pathComparison)) { $script:metaReady = $false }
+                throw "Output is tracked by Git: $path"
+            }
+        }
     }
-    Write-Err "[CODEX-WORKER] Setup failed: $($_.Exception.Message)"
-    exit 2
 }
 
 function Get-StringSha256([string]$Text) {
-    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($sha.ComputeHash($utf8NoBom.GetBytes($Text))).Replace('-', '') }
+    finally { $sha.Dispose() }
+}
+
+function Get-GitHead([string]$Dir) {
     try {
-        $bytes = $utf8NoBom.GetBytes($Text)
-        $hash  = $sha.ComputeHash($bytes)
-        return ([BitConverter]::ToString($hash)).Replace("-", "").ToLowerInvariant()
-    }
-    finally {
-        $sha.Dispose()
-    }
+        $head = Invoke-Git $Dir @('rev-parse', '--verify', '--quiet', 'HEAD^{commit}') -Probe
+        if ($head.Code -eq 0) { return $head.Output }
+        if ($head.Code -eq 1) {
+            $ref = Invoke-Git $Dir @('symbolic-ref', '-q', 'HEAD')
+            if ((Invoke-Git $Dir @('show-ref', '--verify', '--quiet', $ref) -Probe).Code -eq 1) { return 'UNBORN' }
+        }
+    } catch { }
+    return ''
 }
 
 function Get-GitDirtyCount([string]$Dir) {
-    if (-not $gitCmd) { return $null }
-    if ((Invoke-GitQuiet $Dir @("rev-parse", "--is-inside-work-tree")).ExitCode -ne 0) { return $null }
-    $probe = Invoke-GitQuiet $Dir @("status", "--porcelain", "-uall")
-    if ($probe.ExitCode -ne 0) { return $null }
-    $lines = @($probe.Output | Where-Object { $_ -ne "" })
-    return $lines.Count
+    try {
+        $status = Invoke-Git $Dir @('status', '--porcelain', '-uall')
+        if (-not $status) { return 0 }
+        return $status.Split([char]10).Count
+    } catch { return $null }
 }
 
-function Get-GitStateFingerprint([string]$Dir) {
-    if (-not $gitCmd) { return $null }
-    if ((Invoke-GitQuiet $Dir @("rev-parse", "--is-inside-work-tree")).ExitCode -ne 0) { return $null }
-    $statusOut = ((Invoke-GitQuiet $Dir @("status", "--porcelain", "-uall")).Output | Out-String)
-    $diffOut = ""
-    if ((Invoke-GitQuiet $Dir @("rev-parse", "--verify", "HEAD")).ExitCode -eq 0) {
-        $diffOut = ((Invoke-GitQuiet $Dir @("diff", "HEAD", "--")).Output | Out-String)
-    } else {
-        $d1 = ((Invoke-GitQuiet $Dir @("diff", "--")).Output | Out-String)
-        $d2 = ((Invoke-GitQuiet $Dir @("diff", "--cached", "--")).Output | Out-String)
-        $diffOut = $d1 + $d2
-    }
-    return Get-StringSha256 ($statusOut + "`n---DIFF---`n" + $diffOut)
+function Get-GitStateFingerprint([string]$Dir, [string]$Head) {
+    if (-not $Head) { return $null }
+    try {
+        $root = Get-GitDirectory $Dir '--show-toplevel'
+        $ref = Invoke-Git $root @('symbolic-ref', '-q', 'HEAD') -Probe
+        if ($ref.Code -notin 0, 1) { return $null }
+        $symref = if ($ref.Code -eq 0) { $ref.Output } else { 'DETACHED' }
+        $state = [Text.StringBuilder]::new("HEAD=$Head`nSYMREF=$symref`n")
+        [void]$state.AppendLine((Invoke-Git $root @('status', '--porcelain', '-uall') -Binary))
+        [void]$state.AppendLine('---DIFF---').AppendLine((Invoke-Git $root @('diff', '--no-ext-diff', '--no-textconv', '--binary', '--') -Binary))
+        [void]$state.AppendLine('---CACHED---').AppendLine((Invoke-Git $root @('diff', '--cached', '--no-ext-diff', '--no-textconv', '--binary', '--') -Binary))
+        [void]$state.AppendLine('---UNTRACKED---')
+        $paths = Invoke-Git $root @('ls-files', '--others', '--exclude-standard', '-z')
+        foreach ($path in $paths.Split([char]0, [StringSplitOptions]::RemoveEmptyEntries)) {
+            [void]$state.Append($path).Append([char]0)
+            $item = [IO.FileInfo]::new([IO.Path]::Combine($root, $path))
+            $target = Get-LinkTarget $item
+            if ($target) {
+                [void]$state.Append('L:').Append($target)
+            } elseif ($item.Exists) {
+                [void]$state.Append($item.Attributes).Append($item.UnixFileMode).Append(':')
+                [void]$state.Append((Invoke-Git $root @('hash-object', '--no-filters', '--', $path)))
+            } else {
+                [void]$state.Append('MISSING')
+            }
+            [void]$state.Append([char]0)
+        }
+        return Get-StringSha256 $state.ToString()
+    } catch { return $null }
 }
 
 function Get-SummaryStatus([string]$Path) {
-    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return "NONE" }
-    $info = Get-Item -LiteralPath $Path
-    if ($info.Length -eq 0) { return "NONE" }
-    $head = Get-Content -LiteralPath $Path -TotalCount 15 -Encoding UTF8 -ErrorAction SilentlyContinue
-    foreach ($line in $head) {
-        if ($line -match '^[\s#*`]*STATUS:\s*(DONE|BLOCKED)(?:[\s*`]|$)') {
-            return $Matches[1]
+    $file = [IO.FileInfo]::new($Path)
+    if (-not $file.Exists -or $file.Length -eq 0) { return 'NONE' }
+    $reader = [IO.StreamReader]::new($Path, $utf8NoBom)
+    try {
+        for ($i = 0; $i -lt 15; $i++) {
+            $line = $reader.ReadLine()
+            if ($null -eq $line) { break }
+            if ($line -match '^[\s#*_`]*STATUS[*_`]*:[\s*_`]*(DONE|BLOCKED)(?:$|[^\p{L}\p{Nd}])') {
+                return $Matches[1].ToUpperInvariant()
+            }
+        }
+    } finally { $reader.Dispose() }
+    return 'UNKNOWN'
+}
+
+# The receipt is a flat object with fixed ASCII keys and scalar values.
+function Format-ReceiptJson($Meta) {
+    $fields = foreach ($entry in $Meta.GetEnumerator()) {
+        $value = $entry.Value
+        if ($null -eq $value) { $json = 'null' }
+        elseif ($value -is [bool]) { $json = $value.ToString().ToLowerInvariant() }
+        elseif ($value -is [string]) {
+            $escaped = $value.Replace('\', '\\').Replace('"', '\"').Replace("`t", '\t').Replace("`r", '\r').Replace("`n", '\n')
+            $json = '"' + [regex]::Replace($escaped, '[\x00-\x1f]', { param($m) '\u{0:x4}' -f [int][char]$m.Value }) + '"'
+        } else { $json = $value.ToString([Globalization.CultureInfo]::InvariantCulture) }
+        '  "' + $entry.Key + '": ' + $json
+    }
+    return "{`n" + ($fields -join ",`n") + "`n}`n"
+}
+
+function Assert-Base([string]$Dir, [string]$Ref) {
+    if ($baseRefExplicit) {
+        $base = Invoke-Git $SourceWorkDir @('rev-parse', '--verify', '--end-of-options', "${BaseRef}^{commit}")
+        $tip = Invoke-Git $Dir @('rev-parse', '--verify', "${Ref}^{commit}")
+        if ($base -cne $tip) { throw "$Ref does not match explicit -BaseRef $BaseRef" }
+    }
+}
+
+function Open-WriteLock([string]$Path) {
+    # Setup mutex serializes stale-owner recovery. The live handle denies deletion.
+    if ([IO.File]::Exists($Path)) {
+        try {
+            # DeleteOnClose also requests delete access on the writer's handle.
+            $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+            $inputFile = [IO.FileStream]::new($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+            try {
+                $reader = [IO.StreamReader]::new($inputFile, $utf8NoBom)
+                try { $owner = $reader.ReadToEnd().Trim() } finally { $reader.Dispose() }
+            } finally { $inputFile.Dispose() }
+        } catch [IO.FileNotFoundException] {
+            # A live writer may have closed (and deleted) the file since Exists.
+            $owner = $null
+        } catch [IO.IOException], [UnauthorizedAccessException] { throw "Write worker lock is busy: $Path" }
+        if ($null -ne $owner -and ($owner -notmatch '^[1-9][0-9]*$' -or (Get-Process -Id $owner -ErrorAction SilentlyContinue))) {
+            throw "Write worker lock is busy: $Path"
+        }
+        [IO.File]::Delete($Path)
+    }
+    $stream = [IO.FileStream]::new($Path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write,
+        [IO.FileShare]::Read, 4096, [IO.FileOptions]::DeleteOnClose)
+    try {
+        $bytes = $utf8NoBom.GetBytes("$PID`n")
+        $stream.Write($bytes, 0, $bytes.Length)
+        $stream.Flush()
+        return $stream
+    } catch { $stream.Dispose(); throw }
+}
+
+$execWorkDir = $null
+$worktreeCreated = $false
+$addingWorktree = $false
+$branchCreated = $false
+$activeWorktreeBranch = ''
+$codexStarted = $false
+$codexPid = $null
+$mutexHeld = $false
+$mutex = $null
+$writeLock = $null
+$proc = $null
+$metaReady = $false
+$startedUtc = [DateTimeOffset]::UtcNow
+$gitHeadBefore = ''
+$gitDirtyBefore = $null
+$gitFpBefore = $null
+$exitCode = 130
+$runStatus = 'interrupted'
+try {
+    if ($Sandbox -cnotin 'read-only', 'workspace-write', 'danger-full-access') { throw "Invalid sandbox: $Sandbox" }
+    if ($ReasoningEffort -cnotin '', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra') { throw "Invalid reasoning effort: $ReasoningEffort" }
+    if ($WorktreeDir -and $SkipGitCheck) { throw '-WorktreeDir conflicts with -SkipGitCheck' }
+    if (-not $WorktreeDir -and ($baseRefExplicit -or $branchExplicit)) { throw '-WorktreeBranch and -BaseRef require -WorktreeDir' }
+    $SourceWorkDir = Get-PhysicalPath $WorkDir
+    $ExecWorkDir = $SourceWorkDir
+    if (-not [IO.Directory]::Exists($SourceWorkDir)) { throw "Invalid work directory: $WorkDir" }
+    $SpecFile = Get-PhysicalPath $SpecFile
+    if (-not [IO.File]::Exists($SpecFile)) { throw "Missing spec file: $SpecFile" }
+    $specContent = [IO.File]::ReadAllText($SpecFile, $utf8NoBom)
+    if (-not $specContent.Length) { throw "Empty spec file: $SpecFile" }
+    $images = foreach ($img in $Image) {
+        if (-not (Test-Path -LiteralPath $img -PathType Leaf)) { throw "Missing image: $img" }
+        Get-PhysicalPath $img
+    }
+
+    if (-not $MetaFile) {
+        $MetaFile = if ($SummaryFile.EndsWith('-summary.md')) { $SummaryFile.Substring(0, $SummaryFile.Length - 11) + '-meta.json' } else { "$SummaryFile.meta.json" }
+    }
+    $SummaryFile, $MetaFile = foreach ($path in $SummaryFile, $MetaFile) {
+        if ($path.EndsWith('/') -or $path.EndsWith('\')) { throw "Output path must name a file: $path" }
+        $raw = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path)
+        if ([IO.Directory]::Exists($raw) -or (Get-LinkTarget ([IO.FileInfo]::new($raw)))) {
+            throw "Invalid output file: $path"
+        }
+        Get-PhysicalPath $raw
+    }
+    $gitCommonDir = $null
+    if (-not $SkipGitCheck -and (Test-Repo $SourceWorkDir)) {
+        $gitCommonDir = Get-GitDirectory $SourceWorkDir '--git-common-dir'
+        Assert-UntrackedOutputs $SourceWorkDir
+    }
+    if ($WorktreeDir) {
+        if (-not $gitCommonDir) { throw '-WorktreeDir requires a Git repository' }
+        $WorktreeDir = Get-PhysicalPath $WorktreeDir -WorktreeRoot
+        if (Test-Repo $WorktreeDir) { Assert-UntrackedOutputs $WorktreeDir }
+        foreach ($path in $MetaFile, $SummaryFile) {
+            if (Test-InWorktree $path) { throw "Output is inside the worktree: $path" }
         }
     }
-    return "UNKNOWN"
-}
-
-# 5. Build codex exec argument list
-$codexArgs = @(
-    "exec",
-    "--cd", $ExecWorkDir,
-    "--sandbox", $Sandbox,
-    "--color", "never"
-)
-
-if ($ResumeLast) {
-    $codexArgs += @("resume", "--last")
-}
-
-if ($SkipGitCheck) {
-    $codexArgs += "--skip-git-repo-check"
-}
-if ($Model -ne "") {
-    $codexArgs += @("--model", $Model)
-}
-if ($ReasoningEffort -ne "") {
-    $codexArgs += @("-c", "model_reasoning_effort=`"$ReasoningEffort`"")
-}
-foreach ($img in $Image) {
-    if ($img) {
-        $codexArgs += @("--image", ([System.IO.Path]::GetFullPath($img)))
+    if ($SummaryFile.Equals($SpecFile, $pathComparison) -or $MetaFile.Equals($SpecFile, $pathComparison) -or $MetaFile.Equals($SummaryFile, $pathComparison)) {
+        throw 'Spec, summary and meta must be distinct files'
     }
-}
+    if ([IO.File]::Exists($MetaFile)) { [IO.File]::Delete($MetaFile) }
+    $metaReady = $true
+    if ([IO.File]::Exists($SummaryFile)) { [IO.File]::Delete($SummaryFile) }
 
-$codexArgs += @("--output-last-message", $SummaryFile, "-")
+    $cmd = Get-Command codex -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    $codexExe = $cmd.Source
+    if (-not $codexExe) {
+        $candidates = @(
+            if ($env:LOCALAPPDATA) { [IO.Path]::Combine($env:LOCALAPPDATA, 'Programs\OpenAI\Codex\bin\codex.exe') }
+            [IO.Path]::Combine([string[]]@($HOME, '.codex', 'packages', 'standalone', 'current', 'bin', 'codex.exe'))
+            if ($env:APPDATA) { [IO.Path]::Combine($env:APPDATA, 'npm', 'codex.cmd') }
+        )
+        $codexExe = $candidates | Where-Object { [IO.File]::Exists($_) } | Select-Object -First 1
+    }
+    if (-not $codexExe) { $exitCode = 127; throw 'Could not locate codex executable' }
+    if ($gitCommonDir) {
+        $key = if ($windows) { $gitCommonDir.ToUpperInvariant() } else { $gitCommonDir }
+        $name = "codex-worker-setup-$(Get-StringSha256 $key)"
+        if ($windows) { $name = "Global\$name" }
+        $mutex = [Threading.Mutex]::new($false, $name)
+        try { $mutexHeld = $mutex.WaitOne(20000) } catch [Threading.AbandonedMutexException] { $mutexHeld = $true }
+        if (-not $mutexHeld) { throw "Timed out waiting for setup lock: $gitCommonDir" }
+    }
+    if ($WorktreeDir) {
+        if ($WorktreeDir.Equals($SourceWorkDir, $pathComparison)) { throw 'Worktree is the source directory' }
+        if (Test-Path -LiteralPath $WorktreeDir) {
+            if (-not (Test-Path -LiteralPath (Join-Path $WorktreeDir '.git') -PathType Leaf)) { throw "Expected a linked Git worktree: $WorktreeDir" }
+            $common = Get-GitDirectory $WorktreeDir '--git-common-dir'
+            if (-not $common.Equals($gitCommonDir, $pathComparison)) { throw "Worktree belongs to another repository: $WorktreeDir" }
+            $admin = Get-GitDirectory $WorktreeDir '--git-dir'
+            $backlink = [IO.File]::ReadAllText([IO.Path]::Combine($admin, 'gitdir')).TrimEnd([char]10, [char]13)
+            $registered = Get-PhysicalPath ([IO.Path]::Combine($admin, $backlink))
+            if (-not $registered.Equals([IO.Path]::Combine($WorktreeDir, '.git'), $pathComparison)) {
+                throw "Worktree registration points elsewhere: $WorktreeDir"
+            }
+            $activeWorktreeBranch = Invoke-Git $WorktreeDir @('branch', '--show-current')
+            if ($WorktreeBranch -and $WorktreeBranch -cne $activeWorktreeBranch) { throw "Unexpected worktree branch: $activeWorktreeBranch" }
+            Assert-Base $WorktreeDir 'HEAD'
+        } else {
+            if (-not $WorktreeBranch) { throw '-WorktreeBranch is required to create a worktree' }
+            if ((Invoke-Git $SourceWorkDir @('check-ref-format', '--branch', $WorktreeBranch)) -cne $WorktreeBranch) { throw "Invalid branch: $WorktreeBranch" }
+            [void](Invoke-Git $SourceWorkDir @('rev-parse', '--verify', 'HEAD^{commit}'))
+            if (Get-GitDirtyCount $SourceWorkDir) { Write-Warning 'Uncommitted changes in source will be absent in the new worktree' }
+            $ref = "refs/heads/$WorktreeBranch"
+            $probe = Invoke-Git $SourceWorkDir @('show-ref', '--verify', '--quiet', $ref) -Probe
+            $newBranch = $probe.Code -eq 1
+            if ($probe.Code -eq 0) {
+                Assert-Base $SourceWorkDir $ref
+                $addArgs = @('worktree', 'add', '--', $WorktreeDir, $WorktreeBranch)
+            } elseif ($probe.Code -eq 1) {
+                $addArgs = @('worktree', 'add', '-b', $WorktreeBranch, '--', $WorktreeDir, $BaseRef)
+            } else { throw "Cannot check branch: $ref" }
+            $addingWorktree = $true
+            [void](Invoke-Git $SourceWorkDir $addArgs)
+            $branchCreated = $newBranch
+            $worktreeCreated = $true
+            $addingWorktree = $false
+            $activeWorktreeBranch = $WorktreeBranch
+        }
+        $ExecWorkDir = $WorktreeDir
+        foreach ($path in $MetaFile, $SummaryFile) {
+            if (-not (Get-PhysicalPath $path).Equals($path, $pathComparison)) {
+                if ($path.Equals($MetaFile, $pathComparison)) { $metaReady = $false }
+                throw "Checkout changed output path: $path"
+            }
+        }
+        Assert-UntrackedOutputs $ExecWorkDir
+    }
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($MetaFile))
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($SummaryFile))
+    if ($gitCommonDir) {
+        $exclude = Join-Path $gitCommonDir 'info/exclude'
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($exclude))
+        if (-not [IO.File]::Exists($exclude) -or [IO.File]::ReadAllLines($exclude) -cnotcontains '.codex-tasks/') {
+            [IO.File]::AppendAllText($exclude, "`n# Antigravity codex-worker task artifacts`n.codex-tasks/`n", $utf8NoBom)
+        }
+        if ($Sandbox -ne 'read-only') {
+            $gitDir = Get-GitDirectory $ExecWorkDir '--git-dir'
+            $writeLock = Open-WriteLock (Join-Path $gitDir 'codex-worker-write.lock')
+        }
+        $mutex.ReleaseMutex()
+        $mutexHeld = $false
+    }
 
-Write-Host "[CODEX-WORKER] Binary  : $codexExe"
-Write-Host "[CODEX-WORKER] WorkDir : $ExecWorkDir"
-if ($worktreeMode) {
-    Write-Host "[CODEX-WORKER] Worktree: branch=$(if ($activeWorktreeBranch) { $activeWorktreeBranch } else { '(detached)' }) | created=$worktreeCreated | source=$SourceWorkDir"
-}
-Write-Host "[CODEX-WORKER] Sandbox : $Sandbox | ResumeLast: $ResumeLast | Model: $(if ($Model) { $Model } else { '(default)' }) | Effort: $(if ($ReasoningEffort) { $ReasoningEffort } else { '(default)' })"
-Write-Host "[CODEX-WORKER] Spec    : $SpecFile"
-Write-Host "[CODEX-WORKER] Summary : $SummaryFile"
-Write-Host "[CODEX-WORKER] Meta    : $MetaFile"
-Write-Host "------------------------------------------------------------"
+    $codexArgs = @('exec', '--cd', $ExecWorkDir, '--sandbox', $Sandbox, '--color', 'never')
+    if ($ResumeLast) { $codexArgs += @('resume', '--last') }
+    if ($SkipGitCheck) { $codexArgs += '--skip-git-repo-check' }
+    if ($Model) { $codexArgs += @('--model', $Model) }
+    if ($ReasoningEffort) { $codexArgs += @('-c', "model_reasoning_effort=`"$ReasoningEffort`"") }
+    foreach ($img in $images) { $codexArgs += @('--image', $img) }
+    $codexArgs += @('--output-last-message', $SummaryFile, '-')
 
-$gitDirtyBefore = Get-GitDirtyCount $ExecWorkDir
-$gitFpBefore    = Get-GitStateFingerprint $ExecWorkDir
-$startedUtc     = [DateTimeOffset]::UtcNow
-$exitCode       = 1
-$runStatus      = "interrupted"
-
-Push-Location -LiteralPath $ExecWorkDir
-try {
+    if (-not $SkipGitCheck) {
+        $gitHeadBefore = Get-GitHead $ExecWorkDir
+        $gitDirtyBefore = Get-GitDirtyCount $ExecWorkDir
+        $gitFpBefore = Get-GitStateFingerprint $ExecWorkDir $gitHeadBefore
+    }
+    $info = [Diagnostics.ProcessStartInfo]::new()
+    $info.WorkingDirectory = $ExecWorkDir
+    $info.UseShellExecute = $false
+    $info.RedirectStandardInput = $true
+    if ($info.PSObject.Properties['StandardInputEncoding']) { $info.StandardInputEncoding = $utf8NoBom }
+    $info.FileName = $codexExe
+    $info.Arguments = Join-NativeArguments $codexArgs
+    if ($windows -and [IO.Path]::GetExtension($codexExe) -in '.cmd', '.bat') {
+        if ($codexExe.Contains('!') -or ($codexArgs -like '*!*')) { throw "Paths or arguments containing '!' require a native Codex executable" }
+        $info.FileName = $env:ComSpec
+        # Expand argument values after cmd has parsed redirections and metacharacters.
+        $refs = for ($i = 0; $i -lt $codexArgs.Count; $i++) {
+            $info.EnvironmentVariables["CW_ARG_$i"] = Join-NativeArguments @($codexArgs[$i])
+            "!CW_ARG_$i!"
+        }
+        $info.EnvironmentVariables['CW_SHIM'] = '"' + $codexExe + '"'
+        $info.Arguments = '/d /v:on /s /c "!CW_SHIM! ' + ($refs -join ' ') + '"'
+    }
+    Write-Host "[CODEX-WORKER] Starting $codexExe in $ExecWorkDir ($Sandbox)"
+    $proc = [Diagnostics.Process]::Start($info)
+    $codexPid = $proc.Id
     $codexStarted = $true
-    $specContent | & $codexExe @codexArgs
-    $exitCode = $LASTEXITCODE
-    if ($exitCode -ne 0) {
-        $runStatus = "failed"
-    } elseif ((Test-Path -LiteralPath $SummaryFile -PathType Leaf) -and ((Get-Item -LiteralPath $SummaryFile).Length -gt 0)) {
-        $runStatus = "completed"
-    } else {
-        $runStatus = "completed_no_summary"
+    $exitCode = 130
+    $bytes = $utf8NoBom.GetBytes($specContent)
+    $inputStream = $proc.StandardInput.BaseStream
+    $write = $inputStream.WriteAsync($bytes, 0, $bytes.Length)
+    while (-not $write.IsCompleted) { Start-Sleep -Milliseconds 50 }
+    $write.GetAwaiter().GetResult()
+    $inputStream.Close()
+    while (-not $proc.WaitForExit(200)) { }
+    $exitCode = $proc.ExitCode
+    $runStatus = if ($exitCode -ne 0) { 'failed' } elseif ((Get-SummaryStatus $SummaryFile) -eq 'NONE') { 'completed_no_summary' } else { 'completed' }
+} catch {
+    [Console]::Error.WriteLine("[CODEX-WORKER] $($_.Exception.Message)")
+    $runStatus = 'failed'
+    if ($codexStarted) {
+        if (-not $proc.HasExited) { [void]$proc.WaitForExit(1000) }
+        $exitCode = if ($proc.HasExited -and $proc.ExitCode -ne 0) { $proc.ExitCode } else { 1 }
+    } elseif ($exitCode -ne 127) { $exitCode = 2 }
+} finally {
+    try {
+        if ($proc) {
+            if (-not $proc.HasExited) {
+                if ($proc.GetType().GetMethod('Kill', [type[]]@([bool]))) { $proc.Kill($true) }
+                else {
+                    if ($windows) {
+                        $killInfo = [Diagnostics.ProcessStartInfo]::new([IO.Path]::Combine($env:SystemRoot, 'System32', 'taskkill.exe'), "/T /F /PID $($proc.Id)")
+                        $killInfo.UseShellExecute = $false
+                        $killInfo.CreateNoWindow = $true
+                        $killer = [Diagnostics.Process]::Start($killInfo)
+                        try { [void]$killer.WaitForExit(5000) } finally { $killer.Dispose() }
+                    }
+                    if (-not $proc.HasExited) { $proc.Kill() }
+                }
+                if (-not $proc.WaitForExit(5000)) { throw "Process $codexPid did not terminate" }
+            }
+            $proc.Dispose()
+        }
+        if (-not $codexStarted) {
+            if ($writeLock) { $writeLock.Dispose(); $writeLock = $null }
+            try {
+                # A failed checkout hook or interruption can leave the branch and registration.
+                if ($addingWorktree) {
+                    if ([IO.File]::Exists([IO.Path]::Combine($WorktreeDir, '.git'))) {
+                        $worktreeCreated = (Get-GitDirectory $WorktreeDir '--git-common-dir').Equals($gitCommonDir, $pathComparison)
+                    }
+                    $branchCreated = $newBranch -and (Invoke-Git $SourceWorkDir @('show-ref', '--verify', '--quiet', $ref) -Probe).Code -eq 0
+                }
+                if ($worktreeCreated) { [void](Invoke-Git $SourceWorkDir @('worktree', 'remove', '--force', $WorktreeDir)) }
+                if ($branchCreated) { [void](Invoke-Git $SourceWorkDir @('branch', '-D', '--', $WorktreeBranch)) }
+            } catch { [Console]::Error.WriteLine("Worktree rollback failed: $($_.Exception.Message)") }
+            if ($metaReady -and $WorktreeDir -and (Test-InWorktree $MetaFile)) { $metaReady = $false }
+        }
+        if ($metaReady) {
+            $finishedUtc = [DateTimeOffset]::UtcNow
+            $summaryStatus = Get-SummaryStatus $SummaryFile
+            $gitHeadAfter = ''
+            $gitDirtyAfter = $null
+            $gitFpAfter = $null
+            if (-not $SkipGitCheck) {
+                $gitHeadAfter = Get-GitHead $ExecWorkDir
+                $gitDirtyAfter = Get-GitDirtyCount $ExecWorkDir
+                $gitFpAfter = Get-GitStateFingerprint $ExecWorkDir $gitHeadAfter
+            }
+            $meta = [ordered]@{
+                status = $runStatus
+                exit_code = $exitCode
+                launcher_pid = $PID
+                codex_pid = $codexPid
+                started_at = $startedUtc.ToString("yyyy-MM-ddTHH:mm:ssZ")
+                finished_at = $finishedUtc.ToString("yyyy-MM-ddTHH:mm:ssZ")
+                duration_sec = [int][Math]::Max(0, [Math]::Floor(($finishedUtc - $startedUtc).TotalSeconds))
+                work_dir = $ExecWorkDir
+                source_work_dir = $SourceWorkDir
+                worktree_mode = [bool]$WorktreeDir
+                worktree_created = $worktreeCreated
+                worktree_branch = $activeWorktreeBranch
+                sandbox = $Sandbox
+                model = $Model
+                reasoning_effort = $ReasoningEffort
+                resume_last = [bool]$ResumeLast
+                spec_file = $SpecFile
+                summary_file = $SummaryFile
+                summary_present = $summaryStatus -ne 'NONE'
+                summary_status = $summaryStatus
+                git_dirty_before = $gitDirtyBefore
+                git_dirty_after = $gitDirtyAfter
+                git_head_before = $gitHeadBefore
+                git_head_after = $gitHeadAfter
+                git_state_changed = if ($gitFpBefore -and $gitFpAfter) { $gitFpBefore -cne $gitFpAfter } else { $null }
+            }
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($MetaFile))
+            $tmp = "$MetaFile.tmp.$PID"
+            $stream = [IO.File]::Open($tmp, [IO.FileMode]::CreateNew)
+            try {
+                $bytes = $utf8NoBom.GetBytes((Format-ReceiptJson $meta))
+                $stream.Write($bytes, 0, $bytes.Length)
+            } finally { $stream.Dispose() }
+            if ([IO.File].GetMethod('Move', [type[]]@([string], [string], [bool]))) {
+                [IO.File]::Move($tmp, $MetaFile, $true)
+            } elseif ([IO.File]::Exists($MetaFile)) {
+                [IO.File]::Replace($tmp, $MetaFile, [NullString]::Value)
+            } else { [IO.File]::Move($tmp, $MetaFile) }
+        }
+    } finally {
+        if ($writeLock) { $writeLock.Dispose() }
+        if ($mutexHeld) { $mutex.ReleaseMutex() }
+        if ($mutex) { $mutex.Dispose() }
     }
 }
-finally {
-    Pop-Location
-
-    $finishedUtc     = [DateTimeOffset]::UtcNow
-    $durationSec     = [int][Math]::Max(0, [Math]::Floor(($finishedUtc - $startedUtc).TotalSeconds))
-    $summaryPresent  = (Test-Path -LiteralPath $SummaryFile -PathType Leaf) -and ((Get-Item -LiteralPath $SummaryFile).Length -gt 0)
-    $summaryStatus   = Get-SummaryStatus $SummaryFile
-    $gitDirtyAfter   = Get-GitDirtyCount $ExecWorkDir
-    $gitFpAfter      = Get-GitStateFingerprint $ExecWorkDir
-    $gitStateChanged = if ($null -ne $gitFpBefore -and $null -ne $gitFpAfter) { $gitFpBefore -ne $gitFpAfter } else { $null }
-
-    $metaObj = [ordered]@{
-        status            = $runStatus
-        exit_code         = $exitCode
-        launcher_pid      = $PID
-        codex_pid         = $null
-        started_at        = $startedUtc.ToString("yyyy-MM-ddTHH:mm:ssZ")
-        finished_at       = $finishedUtc.ToString("yyyy-MM-ddTHH:mm:ssZ")
-        duration_sec      = $durationSec
-        work_dir          = $ExecWorkDir
-        source_work_dir   = $SourceWorkDir
-        worktree_mode     = $worktreeMode
-        worktree_created  = $worktreeCreated
-        worktree_branch   = $activeWorktreeBranch
-        sandbox           = $Sandbox
-        model             = $Model
-        reasoning_effort  = $ReasoningEffort
-        resume_last       = [bool]$ResumeLast
-        spec_file         = $SpecFile
-        summary_file      = $SummaryFile
-        summary_present   = [bool]$summaryPresent
-        summary_status    = $summaryStatus
-        git_dirty_before  = $gitDirtyBefore
-        git_dirty_after   = $gitDirtyAfter
-        git_state_changed = $gitStateChanged
-    }
-    $metaJson = $metaObj | ConvertTo-Json -Depth 4
-    [System.IO.File]::WriteAllText($MetaFile, $metaJson + "`n", $utf8NoBom)
-}
-
-Write-Host "------------------------------------------------------------"
-if ($exitCode -ne 0) {
-    Write-Err "[CODEX-WORKER] Codex exited with non-zero code: $exitCode (receipt: $MetaFile)"
-    exit $exitCode
-}
-
-if (-not ((Test-Path -LiteralPath $SummaryFile -PathType Leaf) -and ((Get-Item -LiteralPath $SummaryFile).Length -gt 0))) {
-    Write-Warning "[CODEX-WORKER] Codex exited 0, but SummaryFile was missing or empty: $SummaryFile (receipt: $MetaFile)"
-} else {
-    Write-Host "[CODEX-WORKER] Completed successfully ($(Get-SummaryStatus $SummaryFile)). Summary: $SummaryFile | Meta: $MetaFile"
-}
-exit 0
+$receiptMessage = if ($metaReady) { ". Receipt: $MetaFile" } else { '' }
+Write-Host "[CODEX-WORKER] $runStatus (exit $exitCode)$receiptMessage"
+exit $exitCode

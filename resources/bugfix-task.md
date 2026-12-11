@@ -11,12 +11,19 @@
 ## 2. Root-Cause Hypothesis & Scope
 - **Suspected Location(s)**:
   - `path/to/file` (around function/lines ...)
-- **Strict Constraints**:
+- **Files Allowed to Create / Modify**:
+  - `path/to/target_file` — fix location
+  - `path/to/test_file` — regression test
+- **Read-Only Reference Files** (inspect for context, do NOT modify):
+  - `path/to/reference_file`
+- **Strict Constraints (Forbidden Actions)**:
+  - Do NOT modify files outside the allowed scope above under any circumstances (even if needed for compilation — stop immediately and report `STATUS: BLOCKED` instead).
   - Keep the fix minimal, targeted, and surgical — do NOT bundle unrelated refactoring or formatting sweeps.
   - Add or update a regression test covering this exact bug.
-  - Do NOT run `git commit`, `git push`, destructive git commands, or create/remove Git worktrees or branches. Leave changes in the working tree for review.
+  - Do NOT run `git commit`, `git push`, `git reset --hard`, `git checkout --`, or create/remove Git worktrees or branches. Leave all edits unstaged in the working tree for architectural review.
+  - Do NOT touch `.codex-tasks/`.
   - **Early-Stop on Blockers (`STATUS: BLOCKED`)**:
-    - Do NOT guess or apply a speculative workaround. Stop immediately and report `STATUS: BLOCKED` if: (a) reproduction fails or the true root cause contradicts the spec's scope/assumptions, (b) fixing the bug requires an unresolved API/behavioral trade-off, or (c) the fix requires touching files outside the agreed scope.
+    - Do NOT guess or apply a speculative workaround. Stop immediately and report `STATUS: BLOCKED` if: (a) reproduction fails or the true root cause contradicts the spec's scope/assumptions, (b) fixing the bug requires an unresolved API/behavioral trade-off, or (c) the fix requires touching files outside the allowed scope above.
   - **No Over-Defensive Coding**:
     - Validate inputs ONLY at system boundaries (API/CLI/external I/O); trust internal function contracts and static types — do NOT add redundant null/type checks inside internal helpers.
     - Prefer fail-fast over silent fallbacks or speculative `try/catch` blocks.
@@ -24,7 +31,7 @@
     - Avoid obvious line-by-line narration comments; only comment non-obvious invariants or "why".
 
 ## 3. Fix Plan
-1. Confirm the root cause in code (if the actual root cause differs from the hypothesis above, fix the real root cause and explain clearly in your summary).
+1. Confirm the root cause in code (if the actual root cause differs from the hypothesis **within the allowed file scope and without unresolved API/behavioral trade-offs**, fix the real root cause and explain clearly in your summary; otherwise stop immediately and report `STATUS: BLOCKED`).
 2. Apply the minimal fix: ...
 3. Add/update regression test in: ...
 

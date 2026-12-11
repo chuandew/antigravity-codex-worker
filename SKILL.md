@@ -3,6 +3,7 @@ name: codex-worker
 description: >-
   Orchestrate local OpenAI Codex CLI (`codex exec`) as a sandboxed coding worker while you act as Architect and Code Reviewer.
   Activate this skill whenever global coding-delegation rules apply (local core feature development, cross-file refactoring, low-level concurrency/IO/protocol bugfixes and unit tests) OR when the user explicitly asks to delegate coding/research to Codex CLI / GPT CLI (e.g., "让 Codex 写代码", "设计方案派发给 Codex/GPT", "用架构师+Codex 模式", "delegate implementation to Codex").
+  Do NOT activate when running as an individual leaf worker whose prompt begins with `<!-- worker-execution-guard -->`, or when the user asks for multi-model independent cross-verification (use `xwork` instead).
 ---
 
 # Codex Worker Orchestration & Review Skill
@@ -26,10 +27,12 @@ When this skill is active, operate strictly in an **Architect + Worker + Reviewe
    - Special edge case: if the Git repo was just `git init`-ed with **zero commits** (`git rev-parse --verify HEAD` fails), ask or create an initial baseline commit first so `git diff` works cleanly.
 3. **If NOT a Git repo**:
    - Ask the user whether to initialize local Git first (`git init -b main`, `git add .`, `git commit -m "chore: initial baseline"` — **recommended**), or pass `-SkipGitCheck` / `--skip-git-check` if they explicitly prefer running without Git.
+   - Note: `--skip-git-check` disables `git diff` / `git_state_changed` baselines; reserve it for read-only research, or explicitly confirm manual file-by-file verification before any write task.
 
 ### Workspace Isolation Mode & Parallel Scaling (1 / 2 / 3 / 5 Workers)
 - **1 Worker (`in-place`)**: Reuse the current working tree for small, single-module, or tightly coupled changes — and for heavy compiled repositories (e.g., C++/Rust) where preserving one incremental build cache beats parallelism.
-- **2 / 3 / 5 Workers (Isolated Worktrees)**: Actively decompose multi-module work into **2** (dual-module split, e.g. server + client or core + Raft), **3** (medium multi-module features/refactors), or **5** (large cross-package milestones/parity epics) disjoint file-ownership slices, assigning each write worker its own `-WorktreeDir` / `--worktree-dir` + `-WorktreeBranch` / `--worktree-branch` (also use worktree mode for A/B comparisons or keeping the main tree untouched). Note that a new worktree checks out a committed Git ref (`-BaseRef`, default `HEAD`) and will **not** include uncommitted edits from the source working tree — commit or stash prerequisite interface/baseline changes first.
+- **2 / 3 / 5 Workers (All-Isolated Worktrees)**: Actively decompose multi-module work into **2** (dual-module split, e.g., server + client or core + Raft), **3** (medium multi-module features/refactors — everyday sweet spot), or **5** (4–5 orthogonal slices across a large milestone; spawn the exact slice count `N`, never pad empty slices). Assign **every** parallel write worker its own `-WorktreeDir` / `--worktree-dir` + `-WorktreeBranch` / `--worktree-branch` — never mix one `in-place` worker on the main working tree with `N-1` worktrees, because a dirty main tree blocks clean Fan-In integration. (Also use standalone worktree mode for A/B comparisons or keeping the main tree untouched.)
+- **Frozen Baseline & Untracked Dependencies**: A new worktree checks out a committed Git ref (`-BaseRef`, default `HEAD`) and will **not** include uncommitted edits or untracked local dependencies (e.g., `node_modules/`, `.venv/`, `.env`). **Commit** prerequisite interface/baseline changes first (Wave 0) and pass that exact commit OID via `-BaseRef` to all parallel slices; only **stash** unrelated dirty edits.
 - **Directory Hygiene**: Place temporary worktrees in an isolated/hidden sibling or dedicated temp directory (e.g., `<parent>/.worktrees/<task-id>`) rather than cluttering top-level project folders, and always honor any repository/user workspace directory rules.
 - **Keep Task Artifacts in Source Repo**: In worktree mode, always store `<task-id>-spec.md`, `-summary.md`, and `-meta.json` under the **source repository's** `<workspace>/.codex-tasks/` (not inside the temporary worktree). Because `.codex-tasks/` is excluded via `info/exclude`, `git worktree remove` deletes ignored files inside the worktree — keeping artifacts in the source repo preserves audit receipts after cleanup.
 - **Hard Boundary**: Never let Codex create, switch, or delete Git worktrees or branches itself.
@@ -57,7 +60,7 @@ Resolve `<skill-dir>` as the directory containing this `SKILL.md` file, then inv
 - **macOS / Linux (`bash`)**: [run-codex.sh](./scripts/run-codex.sh)
 
 - **Execution Rule**: Because `codex` reads authentication from `~/.codex` and connects to the OpenAI API over the network, set `WaitMsBeforeAsync: 10000` when calling `run_command` (and if your `run_command` tool schema exposes a `BypassSandbox` parameter, set `BypassSandbox: true` ONLY on this dispatch command while keeping your own inspection/review commands sandboxed).
-- **Async Handling**: Coding tasks often take 30–180 seconds. If the command moves to background after 10 seconds, **stop calling tools and wait** — the system automatically wakes you when the background task finishes. Never poll in a loop.
+- **Async Handling**: Coding tasks often take 30–180 seconds. For a single worker, if the command moves to background after 10 seconds, **stop calling tools and wait** — the system automatically wakes you when it finishes. For **multi-worker Fan-Out (2/3/5)**, dispatch **all N background commands in one turn** (with distinct `<task-id>`, `-WorktreeDir`, and `-WorktreeBranch`) before stopping to wait; handle staggered completions as they arrive, and if an early slice reports a shared-contract `STATUS: BLOCKED`, pause integration and check whether running siblings should be stopped or revised. Never poll in a loop.
 - **Command Shape** (resolve `<skill-dir>` and `<workspace-abs-path>` to concrete literal paths — avoid `$(...)` or shell variables so user approval prefix-matches cleanly):
 
 ```powershell
@@ -84,52 +87,66 @@ Optional flags supported by `run-codex.ps1` (and `--kebab-case` equivalents in `
 - `-WorktreeBranch "<branch>"` (`--worktree-branch`): Branch name for the worktree (reuses existing local branch or creates it from `-BaseRef`).
 - `-BaseRef "<ref>"` (`--base-ref`): Starting Git ref when creating a new worktree branch (defaults to `HEAD`).
 - `-MetaFile "<file-path>"` (`--meta-file`): Explicit path for the structured JSON run receipt. Defaults to `<summary-stem>-meta.json` (replacing `-summary.md`) or `<summary-file>.meta.json`.
-- `-Sandbox "<mode>"` (`--sandbox`): `workspace-write` (default for implementation/bugfix), `read-only` (for research/audit), or `danger-full-access` (bypasses Codex's inner `bwrap` sandbox; use when the user explicitly opts in or on Linux hosts where `bwrap` user namespaces are restricted).
+- `-Sandbox "<mode>"` (`--sandbox`): `workspace-write` (default for implementation/bugfix), `read-only` (for research/audit), or `danger-full-access` (bypasses Codex's inner OS sandbox; **only** use when explicitly authorized by the user or an explicit user/project global rule, e.g., on Linux hosts where `bwrap` user namespaces are restricted — never silently escalate permissions on sandbox failure. Because OS filesystem isolation is disabled in this mode, Stage 4 must also audit `source_work_dir` cleanliness and `HEAD` immutability).
 - `-Model "<model-slug>"` (`--model`): Overrides Codex's default model for this run. Only set when the user asks for a specific model; omit otherwise to use `~/.codex/config.toml` default.
 - `-ReasoningEffort "<level>"` (`--reasoning-effort`): Overrides Codex's thinking effort (`minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`) via `-c model_reasoning_effort=...`. Prefer `low` or `medium` for well-specified routine changes to avoid overthinking and over-defensive boilerplate; reserve `high` / `xhigh` for genuinely complex algorithms, concurrency, or deep root-cause debugging. Omit when neither the user nor task complexity calls for an override to use `~/.codex/config.toml` default.
-- `-ResumeLast` (`--resume-last`): Resumes the most recent Codex session in the execution directory (use for Stage 5 clarification or rework; in worktree mode, point `-WorkDir` or `-WorktreeDir` to that same worktree).
-- `-SkipGitCheck` (`--skip-git-check`): Allows execution outside a Git repository when explicitly requested (cannot be combined with `-WorktreeDir`).
-- `-Image "<file-path>"` (`--image`): Attaches reference screenshot/mockup file(s) to the prompt.
+- `-ResumeLast` (`--resume-last`): Resumes the most recent Codex session in the execution directory (use for Stage 5 clarification or rework; in worktree mode, always keep `-WorkDir <source-repo>` and pass `-WorktreeDir <wt> -WorktreeBranch <branch> -ResumeLast` so receipts preserve `worktree_mode` and branch validation).
+- `-SkipGitCheck` (`--skip-git-check`): Allows execution outside a Git repository when explicitly requested (cannot be combined with `-WorktreeDir`; skips `info/exclude` and Git fingerprint checks).
+- `-Image "<file-path>"` (`--image`): Attaches reference screenshot/mockup file(s) to the prompt (resolved to physical paths relative to caller cwd before entering the worktree).
 
 #### Parallel Dispatch Rules (1 / 2 / 3 / 5 Fan-Out / Fan-In)
-- **Read-only concurrency**: Multiple **read-only** tasks (`read-only` sandbox) may run concurrently in the same workspace using distinct `<task-id>` spec/summary/meta filenames; do **not** use `-ResumeLast` / `--resume-last` across concurrent same-directory read-only tasks (they share the same cwd session pool).
-- **Write concurrency**: Multiple **write** tasks (`workspace-write` / `danger-full-access`) MUST NOT share a working tree. Choose **1** (single coupled slice, in-place), **2** (2 disjoint slices), **3** (3 disjoint slices), or **5** (4–5 disjoint slices across a large milestone), giving each write worker its own `-WorktreeDir` + `-WorktreeBranch` (keeping `-ResumeLast` sessions isolated per directory).
+- **Read-only concurrency**: Multiple **read-only** tasks (`read-only` sandbox) may run concurrently in the same workspace using distinct `<task-id>` spec/summary/meta filenames; do **not** run read-only tasks alongside an `in-place` write worker in the same working tree, and do **not** use `-ResumeLast` / `--resume-last` across concurrent same-directory read-only tasks (they share the same cwd session pool).
+- **Write concurrency**: Multiple **write** tasks (`workspace-write` / `danger-full-access`) MUST NOT share a working tree (enforced at runtime by a per-worktree write lock). Choose **1** (single coupled slice, in-place), **2** (2 disjoint slices), **3** (3 disjoint slices — everyday sweet spot), or **5** (4–5 orthogonal slices across a large milestone, spawning the exact slice count `N`), giving **every** parallel write worker its own `-WorktreeDir` + `-WorktreeBranch` while keeping the target working tree clean. Step down concurrency automatically if hitting API rate limits (429), local memory/CPU contention, or heavy review load.
 - **Slice sizing & effort calibration**: Keep each worker focused on 1–3 cohesive capabilities (target ~3–6 min per slice) rather than packing 5–7 features into one monolithic `high`-effort spec. Use `medium` for straightforward RPC/wiring/CRUD/tests and reserve `high`/`xhigh` for complex concurrency, consensus, locking, or protocol state machines.
-- **Fan-Out / Fan-In contract**:
-  1. Freeze shared types, interfaces, and wire/error codes upfront in Stage 1/2 (commit the baseline if needed) and assign **strictly disjoint file ownership** across parallel specs so merges stay conflict-free.
-  2. Inside each parallel worktree, instruct Codex to run **targeted package tests** for its own slice (avoiding 3–5 concurrent full-repo test suites competing for CPU or fixed test ports).
-  3. Review every completed worktree independently (Stage 4), integrate approved slices sequentially onto the target branch, run **one** full-repo verification suite (`vet` / `-race` tests / build), and immediately clean up all temporary worktrees (`git worktree remove` + `git worktree prune`).
+- **Fan-Out / Fan-In Contract (Option A — Target Working Tree Remains Uncommitted for User's Final `git commit`)**:
+  1. **Wave 0 & Disjoint Ownership**: Freeze shared types, interfaces, and wire/error codes upfront in Stage 1/2 (if new shared code is required, land it first via a 1-worker Wave 0 pass and commit that baseline OID as `-BaseRef`) and assign **strictly disjoint file ownership** across parallel specs — zero out-of-scope edits, even for compilation (`STATUS: BLOCKED` instead).
+  2. **Targeted Per-Slice Tests**: Inside each parallel worktree, instruct Codex to run **targeted package/module tests** for its own slice (avoiding 3–5 concurrent full-repo test suites competing for CPU or fixed test ports).
+  3. **All-Slices Review Gate**: Review every completed worktree independently (Stage 4). If any required slice remains `BLOCKED` or fails rework after 2 rounds, **halt before Fan-In** and escalate to the user — never silently half-integrate or discard unapproved work.
+  4. **Patch-Based Integration (Zero Target Commits)**: Because Codex leaves approved edits uncommitted (including untracked files) in each worktree, export each approved worktree `<wt>` to a patch file (immune to custom `gitconfig` diff settings and pipeline exit masking) and apply it sequentially to the clean target working tree `<workspace>`:
+     ```bash
+     git -C "<wt>" add -A
+     git -C "<wt>" diff --cached --binary --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ "<base-oid>" > "<workspace>/.codex-tasks/<task-id>.patch"
+     test -s "<workspace>/.codex-tasks/<task-id>.patch"
+     git -C "<workspace>" apply --3way "<workspace>/.codex-tasks/<task-id>.patch"
+     ```
+     Verify each slice produces a non-empty patch and applies cleanly (run `git -C "<workspace>" reset` afterward if you prefer edits unstaged in `<workspace>`).
+  5. **Single Full-Repo Verification & Failure Loop**: Run **one** full-repo verification suite (`vet` / `-race` tests / build / linter) in `<workspace>`. If cross-slice integration fails, do **NOT** delete worktrees yet — diagnose and either dispatch a targeted integration-fix task in `<workspace>` (within the 2-round rework cap) or revert the clean `<workspace>` (`git -C "<workspace>" reset --hard && git -C "<workspace>" clean -fd`) and run `git -C "<wt>" reset` before reworking the offending slice.
+  6. **Post-Verification Cleanup Gate**: **Only after** full-repo verification passes and `<workspace>` is verified to hold all expected changes (`git status --short -uall`), remove every temporary worktree AND delete its ephemeral local branch:
+     `git worktree remove --force "<wt>"` (or `--force --force` if submodules exist) → `git worktree prune` → `git branch -D "<branch>"`.
 
 ### Stage 4: REVIEW (Strict Independent Acceptance)
 **Never trust Codex's summary at face value.** Perform all checks yourself (in Standard Sandbox Mode):
 
 1. **Read Run Receipt (`<task-id>-meta.json`) & Guard Against Blind Retries**:
-   - Inspect `status` (`completed` | `completed_no_summary` | `failed` | `interrupted`), `exit_code`, `summary_status` (`DONE` | `BLOCKED` | `UNKNOWN` | `NONE`), and `git_state_changed` (along with `git_dirty_before` / `git_dirty_after` as counts).
-   - **No Blind Retries**: If `status` is `failed`, `interrupted`, or `completed_no_summary`, do **NOT** blindly re-run. First run `git status --short` and `git diff` in `work_dir` to verify whether partial edits were left behind (even when dirty file counts look unchanged), then decide deliberately whether to resume (`--resume-last`), revert/clean up, or report the failure to the user.
+   - Inspect `status` (`completed` | `completed_no_summary` | `failed` | `interrupted`), `exit_code`, `summary_status` (`DONE` | `BLOCKED` | `UNKNOWN` | `NONE`), `git_head_before` / `git_head_after`, and `git_state_changed` (along with `git_dirty_before` / `git_dirty_after` as counts).
+   - Verify `git_head_before == git_head_after` (no unauthorized `git commit` or branch switch). When `danger-full-access` was used in worktree mode, also verify `source_work_dir` has no unexpected modifications.
+   - If `status == completed` but `summary_status == UNKNOWN`, treat it as a protocol warning and verify every changed file and test result manually before deciding Verdict.
+   - **No Blind Retries**: If `status` is `failed`, `interrupted`, or `completed_no_summary`, do **NOT** blindly re-run. First run `git status --short -uall` and `git diff HEAD` in `work_dir` to verify whether partial edits were left behind (even when dirty file counts look unchanged), then decide deliberately whether to resume (`--resume-last`), revert/clean up, or report the failure to the user.
 2. **Read Worker Summary**: Read `<workspace>/.codex-tasks/<task-id>-summary.md` to understand Codex's claimed status (`DONE` vs `BLOCKED`), changes, test runs, and caveats.
 3. **Inspect Actual Diffs** (in `work_dir` from the receipt):
-   - Run `git status --short` (check for untracked files or unexpected deletions).
-   - Run `git diff` (and read new untracked files with `read_file`) to review every changed line against your Stage 2 spec:
+   - Run `git status --short -uall` (check for untracked files, staged files, or unexpected deletions).
+   - Run `git diff HEAD` (covering both unstaged and any accidentally staged changes; also read every new untracked file with `read_file`) to review every changed line against your Stage 2 spec:
      - Did Codex follow the exact architecture and interfaces?
-     - Did it touch any forbidden files?
+     - Did it touch any forbidden or out-of-scope files?
      - Are error handling, types, security, and edge cases properly handled?
-     - **High-Value Blindspot Check**: Explicitly verify (a) async/coroutine reentrancy and concurrent state races (e.g. re-entering an already-running async drain/reap), and (b) realistic production retry/backoff time windows and observability counter semantics (avoiding false-positive repair/error increments under benign concurrency).
+     - **High-Value Blindspot Check**: Explicitly verify (a) async/coroutine reentrancy and concurrent state races (e.g., re-entering an already-running async drain/reap), and (b) realistic production retry/backoff time windows and observability counter semantics (avoiding false-positive repair/error increments under benign concurrency).
      - **Anti-Bloat Check**: Reject unnecessary defensive boilerplate (redundant internal guards, speculative fallbacks, single-use over-abstraction, verbose narration comments) and request simplification in Stage 5 rework.
-4. **Run Independent Verification**: Run the project's test suite, typechecker, or linter yourself to confirm everything passes cleanly.
+4. **Run Independent Verification**: Run the slice's targeted test suite, typechecker, or linter yourself (and in multi-worker Fan-In, run the full-repo suite once after integrating all slices) to confirm everything passes cleanly.
 
 ### Stage 5: VERDICT (Clarify, Rework, or Approve)
 - **If Worker Reported `STATUS: BLOCKED`**:
   1. Treat this as an architectural clarification, **NOT** a failed rework round (separate from the 2-round code-rework cap, with its own cap of **at most 2 clarification rounds**; if still blocked after 2 clarifications, halt and escalate to the user).
   2. Verify the reported code evidence yourself. Resolve technical decisions directly, or ask the user if product/requirement intent is ambiguous.
-  3. Write the concrete decision to `<workspace>/.codex-tasks/<task-id>-clarify-1.md` and resume the same session with `-ResumeLast` (`--resume-last`) in the same `work_dir`.
+  3. Write the concrete decision to `<workspace>/.codex-tasks/<task-id>-clarify-1.md` (or `-clarify-2.md`) and resume the same session with `-ResumeLast` (`--resume-last`), pointing `-SummaryFile` to a **distinct** `<workspace>/.codex-tasks/<task-id>-clarify-1-summary.md` (preserving round-1 `BLOCKED` receipts) and passing the same `-WorkDir` + `-WorktreeDir` + `-WorktreeBranch`.
 - **If Review Fails**:
-  1. Write concrete, actionable feedback (exact file paths, line numbers, design deviations, or compiler/test error output) to `<workspace>/.codex-tasks/<task-id>-rework-1.md`.
-  2. Dispatch rework by re-running the launcher with `-ResumeLast` (`--resume-last`), pointing `-SpecFile` to the rework file and `-SummaryFile` to `<task-id>-rework-1-summary.md` (keeping the same `work_dir` / worktree).
+  1. Write concrete, actionable feedback (exact file paths, line numbers, design deviations, or compiler/test error output) to `<workspace>/.codex-tasks/<task-id>-rework-1.md` (or `-rework-2.md`).
+  2. Dispatch rework by re-running the launcher with `-ResumeLast` (`--resume-last`), pointing `-SpecFile` to the rework file and `-SummaryFile` to `<workspace>/.codex-tasks/<task-id>-rework-1-summary.md` (keeping the same `-WorkDir` + `-WorktreeDir` + `-WorktreeBranch`).
   3. Repeat Stage 4 review. Limit automatic rework to **at most 2 rounds**; if Codex still fails after 2 rounds, halt and report the exact blocker to the user.
 - **If Review Passes**:
   Report concisely to the user:
   1. Architectural design summary;
-  2. Files created/modified by Codex (plus worktree path & branch if worktree mode was used);
+  2. Files created/modified by Codex (and for standalone worktree mode, the worktree path & branch);
   3. Your independent review & test verification results;
-  4. Remind the user that changes are ready in the working tree for their final look or `git commit`.
-  5. **Worktree Cleanup Gate** (when `-WorktreeDir` was used): Never leave temporary worktrees behind indefinitely. Once the user merges/cherry-picks or confirms discarding the branch, run `git worktree remove` (or `git worktree remove --force --force` if submodules exist) followed by `git worktree prune`.
+  4. **Target-Tree & Cleanup Status**:
+     - **In-place (1 Worker) or Multi-Worker Fan-In (Option A)**: Confirm that all verified changes are integrated and ready uncommitted in `<workspace>` for the user's final look or `git commit`, and that all temporary Fan-In worktrees and ephemeral branches have been removed (`git worktree remove --force` + `git worktree prune` + `git branch -D`).
+     - **Standalone Worktree / A-B Comparison**: Keep the reviewed worktree intact until the user reviews and either integrates or confirms discarding it, then run `git worktree remove --force` (or `--force --force` if submodules exist) + `git worktree prune` + `git branch -D <tmp-branch>`.

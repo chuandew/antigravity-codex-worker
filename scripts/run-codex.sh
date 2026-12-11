@@ -1,29 +1,41 @@
 #!/usr/bin/env bash
+# ShellCheck does not follow the EXIT handler into receipt generation.
+# shellcheck disable=SC2317
 set -euo pipefail
 
 SPEC_FILE=""
 SUMMARY_FILE=""
 META_FILE=""
-WORK_DIR="$(pwd)"
+WORK_DIR="$(pwd -P)"
 WORKTREE_DIR=""
 WORKTREE_BRANCH=""
 BASE_REF="HEAD"
+BASE_REF_EXPLICIT=0
+BRANCH_EXPLICIT=0
 SANDBOX="workspace-write"
 MODEL=""
 REASONING_EFFORT=""
 RESUME_LAST=0
 SKIP_GIT_CHECK=0
 IMAGES=()
+RESOLVED_IMAGES=()
+
+die() { echo "[CODEX-WORKER] $*" >&2; exit 2; }
+
 
 while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --spec-file|--summary-file|--meta-file|--work-dir|--worktree-dir|--worktree-branch|--base-ref|--sandbox|--model|--reasoning-effort|--image)
+      [[ $# -ge 2 ]] || die "Missing value for $1" ;;
+  esac
   case "$1" in
     --spec-file)        SPEC_FILE="$2"; shift 2 ;;
     --summary-file)     SUMMARY_FILE="$2"; shift 2 ;;
     --meta-file)        META_FILE="$2"; shift 2 ;;
     --work-dir)         WORK_DIR="$2"; shift 2 ;;
     --worktree-dir)     WORKTREE_DIR="$2"; shift 2 ;;
-    --worktree-branch)  WORKTREE_BRANCH="$2"; shift 2 ;;
-    --base-ref)         BASE_REF="$2"; shift 2 ;;
+    --worktree-branch)  BRANCH_EXPLICIT=1; WORKTREE_BRANCH="$2"; shift 2 ;;
+    --base-ref)         BASE_REF_EXPLICIT=1; BASE_REF="$2"; shift 2 ;;
     --sandbox)          SANDBOX="$2"; shift 2 ;;
     --model)            MODEL="$2"; shift 2 ;;
     --reasoning-effort) REASONING_EFFORT="$2"; shift 2 ;;
@@ -37,138 +49,99 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ -z "$SPEC_FILE" || -z "$SUMMARY_FILE" ]]; then
-  echo "[CODEX-WORKER] --spec-file and --summary-file are required." >&2
-  exit 2
-fi
+[[ -n "$SPEC_FILE" && -n "$SUMMARY_FILE" ]] || die "--spec-file and --summary-file are required"
+case "$SANDBOX" in read-only|workspace-write|danger-full-access) ;; *) die "Invalid sandbox: $SANDBOX" ;; esac
+case "$REASONING_EFFORT" in ''|minimal|low|medium|high|xhigh|max|ultra) ;; *) die "Invalid reasoning effort: $REASONING_EFFORT" ;; esac
+[[ -z "$WORKTREE_DIR" || $SKIP_GIT_CHECK == 0 ]] || die "--worktree-dir conflicts with --skip-git-check"
+[[ -n "$WORKTREE_DIR" || $((BRANCH_EXPLICIT + BASE_REF_EXPLICIT)) == 0 ]] || die "--worktree-branch and --base-ref require --worktree-dir"
+[[ -d "$WORK_DIR" ]] || die "Invalid work directory: $WORK_DIR"
+[[ -f "$SPEC_FILE" && -r "$SPEC_FILE" && -s "$SPEC_FILE" ]] || die "Expected a readable, non-empty spec file: $SPEC_FILE"
 
-if [[ -n "$WORKTREE_DIR" && "$SKIP_GIT_CHECK" -eq 1 ]]; then
-  echo "[CODEX-WORKER] --worktree-dir cannot be combined with --skip-git-check." >&2
-  exit 2
-fi
+canonicalize_dir() { (CDPATH='' cd -P -- "$1" && pwd -P); }
 
-if command -v codex >/dev/null 2>&1; then
-  CODEX_BIN="$(command -v codex)"
-elif [[ -x "$HOME/.codex/packages/standalone/current/bin/codex" ]]; then
-  CODEX_BIN="$HOME/.codex/packages/standalone/current/bin/codex"
-else
-  echo "[CODEX-WORKER] Could not locate codex executable in PATH." >&2
-  exit 127
-fi
-
-if [[ ! -d "$WORK_DIR" ]]; then
-  echo "[CODEX-WORKER] Work directory does not exist: $WORK_DIR" >&2
-  exit 2
-fi
-if [[ ! -s "$SPEC_FILE" ]]; then
-  echo "[CODEX-WORKER] Spec file missing or empty: $SPEC_FILE" >&2
-  exit 2
-fi
-
-SOURCE_WORK_DIR="$(cd "$WORK_DIR" && pwd)"
-SPEC_FILE="$(cd "$(dirname "$SPEC_FILE")" && pwd)/$(basename "$SPEC_FILE")"
-
-EXEC_WORK_DIR="$SOURCE_WORK_DIR"
-WORKTREE_MODE="false"
-WORKTREE_CREATED="false"
-ACTIVE_WORKTREE_BRANCH=""
-CODEX_STARTED=0
-
-cleanup_early_worktree() {
-  local rc=$?
-  if [[ "$rc" -ne 0 && "$WORKTREE_CREATED" == "true" && "$CODEX_STARTED" -eq 0 && -n "$WORKTREE_DIR" ]]; then
-    echo "[CODEX-WORKER] Setup failed before Codex launch; removing newly created worktree: $WORKTREE_DIR" >&2
-    git -C "$SOURCE_WORK_DIR" worktree remove --force "$WORKTREE_DIR" >/dev/null 2>&1 || true
-  fi
+# Resolve existing directories physically, including the ancestor of a new path.
+canonicalize_path() {
+  local path=$1 parent leaf
+  [[ $path == /* ]] || path="$(pwd -P)/$path"
+  if [[ -d "$path" ]]; then canonicalize_dir "$path"; return; fi
+  leaf=${path##*/}
+  parent=${path%/*}
+  parent=$(canonicalize_path "${parent:-/}") || return 1
+  case "$leaf" in
+    .|'') printf '%s\n' "$parent" ;;
+    ..) dirname "$parent" ;;
+    *) printf '%s/%s\n' "${parent%/}" "$leaf" ;;
+  esac
 }
-trap cleanup_early_worktree EXIT
 
-if [[ -n "$WORKTREE_DIR" ]]; then
-  if ! command -v git >/dev/null 2>&1; then
-    echo "[CODEX-WORKER] git is required for --worktree-dir." >&2
-    exit 2
-  fi
-  if ! git -C "$SOURCE_WORK_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    echo "[CODEX-WORKER] --work-dir is not a Git repository: $SOURCE_WORK_DIR" >&2
-    exit 2
-  fi
-  if ! git -C "$SOURCE_WORK_DIR" rev-parse --verify HEAD >/dev/null 2>&1; then
-    echo "[CODEX-WORKER] Repository has no commits yet; create an initial commit before using --worktree-dir." >&2
-    exit 2
-  fi
-
-  WT_PARENT="$(dirname "$WORKTREE_DIR")"
-  mkdir -p "$WT_PARENT"
-  WORKTREE_DIR="$(cd "$WT_PARENT" && pwd)/$(basename "$WORKTREE_DIR")"
-  WORKTREE_MODE="true"
-
-  if [[ -e "$WORKTREE_DIR" ]]; then
-    if [[ ! -d "$WORKTREE_DIR" || ! -e "$WORKTREE_DIR/.git" ]] || ! git -C "$WORKTREE_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-      echo "[CODEX-WORKER] Existing --worktree-dir is not a valid Git worktree: $WORKTREE_DIR" >&2
-      exit 2
-    fi
-    EXISTING_BRANCH="$(git -C "$WORKTREE_DIR" branch --show-current 2>/dev/null || true)"
-    if [[ -n "$WORKTREE_BRANCH" && "$EXISTING_BRANCH" != "$WORKTREE_BRANCH" ]]; then
-      echo "[CODEX-WORKER] Existing worktree is on branch '${EXISTING_BRANCH:-(detached)}', expected '$WORKTREE_BRANCH': $WORKTREE_DIR" >&2
-      exit 2
-    fi
-    ACTIVE_WORKTREE_BRANCH="${EXISTING_BRANCH:-$WORKTREE_BRANCH}"
-  else
-    if [[ -z "$WORKTREE_BRANCH" ]]; then
-      echo "[CODEX-WORKER] --worktree-branch is required when creating a new --worktree-dir." >&2
-      exit 2
-    fi
-    SOURCE_DIRTY_CNT="$(git -C "$SOURCE_WORK_DIR" status --porcelain 2>/dev/null | wc -l | tr -d '[:space:]')"
-    if [[ "$SOURCE_DIRTY_CNT" -gt 0 ]]; then
-      echo "[CODEX-WORKER] Warning: source repo has $SOURCE_DIRTY_CNT uncommitted change(s); new worktree checks out committed ref without them." >&2
-    fi
-    if git -C "$SOURCE_WORK_DIR" show-ref --verify --quiet "refs/heads/$WORKTREE_BRANCH"; then
-      git -C "$SOURCE_WORK_DIR" worktree add "$WORKTREE_DIR" "$WORKTREE_BRANCH"
-    else
-      git -C "$SOURCE_WORK_DIR" worktree add -b "$WORKTREE_BRANCH" "$WORKTREE_DIR" "$BASE_REF"
-    fi
-    WORKTREE_CREATED="true"
-    ACTIVE_WORKTREE_BRANCH="$WORKTREE_BRANCH"
-  fi
-  EXEC_WORK_DIR="$WORKTREE_DIR"
+SOURCE_WORK_DIR=$(canonicalize_dir "$WORK_DIR")
+SPEC_FILE=$(canonicalize_path "$SPEC_FILE")
+if [[ ${#IMAGES[@]} -gt 0 ]]; then
+  for img in "${IMAGES[@]}"; do
+    [[ -f "$img" ]] || die "Missing image: $img"
+    RESOLVED_IMAGES+=("$(canonicalize_path "$img")")
+  done
 fi
-
-mkdir -p "$(dirname "$SUMMARY_FILE")"
-SUMMARY_FILE="$(cd "$(dirname "$SUMMARY_FILE")" && pwd)/$(basename "$SUMMARY_FILE")"
-rm -f "$SUMMARY_FILE"
-
 if [[ -z "$META_FILE" ]]; then
-  if [[ "$SUMMARY_FILE" == *-summary.md ]]; then
-    META_FILE="${SUMMARY_FILE%-summary.md}-meta.json"
-  else
-    META_FILE="${SUMMARY_FILE}.meta.json"
-  fi
+  case "$SUMMARY_FILE" in
+    *-summary.md) META_FILE="${SUMMARY_FILE%-summary.md}-meta.json" ;;
+    *) META_FILE="$SUMMARY_FILE.meta.json" ;;
+  esac
 fi
-mkdir -p "$(dirname "$META_FILE")"
-META_FILE="$(cd "$(dirname "$META_FILE")" && pwd)/$(basename "$META_FILE")"
-rm -f "$META_FILE"
+[[ $SUMMARY_FILE != */ && $META_FILE != */ ]] || die "Output path must name a file"
+SUMMARY_FILE=$(canonicalize_path "$SUMMARY_FILE")
+META_FILE=$(canonicalize_path "$META_FILE")
+for path in "$SUMMARY_FILE" "$META_FILE"; do
+  [[ ! -L "$path" && ( ! -e "$path" || -f "$path" ) ]] || die "Invalid output file: $path"
+done
+[[ $SUMMARY_FILE != "$SPEC_FILE" && ! $SUMMARY_FILE -ef $SPEC_FILE &&
+   $META_FILE != "$SPEC_FILE" && ! $META_FILE -ef $SPEC_FILE &&
+   $SUMMARY_FILE != "$META_FILE" && ! $SUMMARY_FILE -ef $META_FILE ]] || die "Spec, summary and meta must be distinct files"
 
-if command -v git >/dev/null 2>&1; then
-  EXCLUDE_FILE="$(git -C "$EXEC_WORK_DIR" rev-parse --git-path info/exclude 2>/dev/null || true)"
-  if [[ -n "$EXCLUDE_FILE" ]]; then
-    [[ "$EXCLUDE_FILE" = /* ]] || EXCLUDE_FILE="$EXEC_WORK_DIR/$EXCLUDE_FILE"
-    mkdir -p "$(dirname "$EXCLUDE_FILE")"
-    [[ -f "$EXCLUDE_FILE" ]] || touch "$EXCLUDE_FILE"
-    if ! grep -qxF ".codex-tasks/" "$EXCLUDE_FILE"; then
-      printf "\n# Antigravity codex-worker task artifacts\n.codex-tasks/\n" >> "$EXCLUDE_FILE"
-    fi
-  fi
-fi
-
-json_escape() {
-  local s="$1"
-  s="${s//\\/\\\\}"
-  s="${s//\"/\\\"}"
-  s="${s//$'\t'/\\t}"
-  s="${s//$'\r'/\\r}"
-  s="${s//$'\n'/\\n}"
-  printf '%s' "$s"
+git_dir_path() {
+  local result
+  result=$(git -C "$1" rev-parse "$2") || return 1
+  [[ $result == /* ]] || result="$1/$result"
+  canonicalize_dir "$result"
 }
+
+in_worktree() (
+  if [[ $GIT_IGNORECASE == true ]]; then shopt -s nocasematch; fi
+  [[ $1 == "$WORKTREE_DIR" || $1 == "${WORKTREE_DIR%/}/"* ]]
+)
+
+check_outputs() {
+  local dir=$1 root path tracked magic=literal
+  if [[ $(git -C "$dir" config --bool core.ignorecase) == true ]]; then magic=icase,literal; fi
+  root=$(git -C "$dir" rev-parse --show-toplevel) || die "Cannot resolve repository: $dir"
+  for path in "$META_FILE" "$SUMMARY_FILE"; do
+    [[ $path == "$root/"* ]] || continue
+    tracked=$(git -C "$root" ls-files -- ":($magic)${path#"$root/"}") || die "Cannot check tracked path: $path"
+    if [[ -n $tracked ]]; then
+      [[ $path != "$META_FILE" ]] || META_READY=0
+      die "Output is tracked by Git: $path"
+    fi
+  done
+}
+
+GIT_COMMON_DIR=""
+if [[ $SKIP_GIT_CHECK == 0 && $(git -C "$SOURCE_WORK_DIR" rev-parse --is-inside-work-tree 2>/dev/null) == true ]]; then
+  GIT_COMMON_DIR=$(git_dir_path "$SOURCE_WORK_DIR" --git-common-dir) || die "Cannot resolve Git common directory"
+  check_outputs "$SOURCE_WORK_DIR"
+fi
+WORKTREE_MODE=false
+if [[ -n "$WORKTREE_DIR" ]]; then
+  [[ -n $GIT_COMMON_DIR ]] || die "--worktree-dir requires a Git repository"
+  WORKTREE_DIR=$(canonicalize_path "$WORKTREE_DIR")
+  WORKTREE_MODE=true
+  GIT_IGNORECASE=$(git -C "$SOURCE_WORK_DIR" config --bool core.ignorecase || true)
+  for path in "$SUMMARY_FILE" "$META_FILE"; do
+    if in_worktree "$path"; then die "Output is inside the worktree: $path"; fi
+  done
+  if [[ $(git -C "$WORKTREE_DIR" rev-parse --is-inside-work-tree 2>/dev/null) == true ]]; then
+    check_outputs "$WORKTREE_DIR"
+  fi
+fi
 
 hash_stdin() {
   if command -v sha256sum >/dev/null 2>&1; then
@@ -180,69 +153,175 @@ hash_stdin() {
   fi
 }
 
-git_dirty_count() {
-  local dir="$1"
-  if command -v git >/dev/null 2>&1 && git -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    git -C "$dir" status --porcelain -uall 2>/dev/null | wc -l | tr -d '[:space:]'
-  else
-    printf '%s' "null"
+git_head_oid() {
+  local oid ref
+  if oid=$(git -C "$1" rev-parse --verify --quiet 'HEAD^{commit}' 2>/dev/null); then
+    printf '%s' "$oid"
+  elif [[ $? == 1 ]] && ref=$(git -C "$1" symbolic-ref -q HEAD 2>/dev/null) && [[ $ref == refs/heads/* ]]; then
+    if git -C "$1" show-ref --verify --quiet "$ref"; then return 0
+    elif [[ $? == 1 ]]; then printf UNBORN; fi
   fi
+}
+
+git_dirty_count() {
+  local count
+  if count=$(git -C "$1" status --porcelain -uall 2>/dev/null | wc -l); then
+    printf '%d' "$count"
+  else
+    printf null
+  fi
+}
+
+fingerprint_input() {
+  local root=$1 head=$2 ref path mode hash
+  ref=$(git -C "$root" symbolic-ref -q HEAD) || {
+    [[ $? == 1 ]] || return 1
+    ref=DETACHED
+  }
+  printf 'HEAD=%s\nSYMREF=%s\n' "$head" "$ref"
+  git -C "$root" status --porcelain -uall || return 1
+  printf '\n---DIFF---\n'
+  git -C "$root" diff --no-ext-diff --no-textconv --binary -- || return 1
+  printf '\n---CACHED---\n'
+  git -C "$root" diff --cached --no-ext-diff --no-textconv --binary -- || return 1
+  printf '\n---UNTRACKED---\n'
+  git -C "$root" ls-files --others --exclude-standard -z |
+    while IFS= read -r -d '' path; do
+      printf '%s\0' "$path"
+      if [[ -L "$root/$path" ]]; then
+        printf 'L:'
+        readlink "$root/$path" || return 1
+      elif [[ -f "$root/$path" && -r "$root/$path" ]]; then
+        mode=$(stat -c '%a' "$root/$path" 2>/dev/null || stat -f '%Lp' "$root/$path") || return 1
+        hash=$(git -C "$root" hash-object --no-filters -- "$path") || return 1
+        printf '%s:%s' "$mode" "$hash"
+      else
+        printf MISSING
+      fi
+      printf '\0'
+    done
 }
 
 git_state_fingerprint() {
-  local dir="$1"
-  if ! command -v git >/dev/null 2>&1 || ! git -C "$dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    printf '%s' ""
-    return
-  fi
-  {
-    git -C "$dir" status --porcelain -uall 2>/dev/null || true
-    printf '\n---DIFF---\n'
-    if git -C "$dir" rev-parse --verify HEAD >/dev/null 2>&1; then
-      git -C "$dir" diff HEAD -- 2>/dev/null || true
-    else
-      git -C "$dir" diff -- 2>/dev/null || true
-      git -C "$dir" diff --cached -- 2>/dev/null || true
-    fi
-  } | hash_stdin
+  local dir=$1 head=$2 root digest
+  [[ -n $head ]] || return 0
+  root=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null) || return 0
+  if digest=$(fingerprint_input "$root" "$head" | hash_stdin); then printf '%s' "$digest"; fi
 }
 
 detect_summary_status() {
-  local file="$1"
-  if [[ ! -s "$file" ]]; then
-    printf '%s' "NONE"
-    return
-  fi
-  local match=""
-  match="$(head -n 15 "$file" | tr -d '\r' | grep -m1 -E '^[[:space:]#*`]*STATUS:[[:space:]]*(DONE|BLOCKED)([[:space:]*`]|$)' || true)"
-  if [[ -n "$match" ]]; then
-    if printf '%s' "$match" | grep -q 'BLOCKED'; then
-      printf '%s' "BLOCKED"
-    else
-      printf '%s' "DONE"
+  # Backticks in this character class are Markdown delimiters.
+  # shellcheck disable=SC2016
+  local line token n=0 regex='^[[:space:]#*_`]*STATUS[*_`]*:[[:space:]*_`]*(DONE|BLOCKED)($|[^[:alnum:]])'
+  [[ -s "$1" ]] || { printf NONE; return; }
+  shopt -s nocasematch
+  while (( n < 15 )) && { IFS= read -r line || [[ -n $line ]]; }; do
+    n=$((n + 1))
+    line=${line//$'\r'/}
+    if [[ $line =~ $regex ]]; then
+      token=${BASH_REMATCH[1]}
+      printf '%s' "$token" | tr '[:lower:]' '[:upper:]'
+      return
     fi
-  else
-    printf '%s' "UNKNOWN"
+  done < "$1"
+  printf UNKNOWN
+}
+
+EXEC_WORK_DIR=$SOURCE_WORK_DIR
+WORKTREE_CREATED=false
+BRANCH_CREATED=false
+ACTIVE_WORKTREE_BRANCH=""
+SETUP_LOCK_DIR=""
+WRITE_LOCK_DIR=""
+META_READY=0
+CODEX_STARTED=0
+CODEX_PID=0
+CODEX_RECEIPT_PID=null
+CODEX_PGID_IS_PID=0
+GIT_DIRTY_BEFORE=null
+GIT_HEAD_BEFORE=""
+GIT_FP_BEFORE=""
+STARTED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+START_EPOCH=$(date +%s)
+RUN_STATUS=failed
+PENDING_SIGNAL=0
+DEFER_SIGNAL=0
+
+release_lockdir() {
+  local lock=$1
+  if [[ -n $lock && -f "$lock/pid" && $(cat "$lock/pid" 2>/dev/null || true) == "$$" ]]; then
+    rm -f "$lock/pid"
+    rmdir "$lock" 2>/dev/null || true
   fi
 }
 
-GIT_DIRTY_BEFORE="$(git_dirty_count "$EXEC_WORK_DIR")"
-GIT_FP_BEFORE="$(git_state_fingerprint "$EXEC_WORK_DIR")"
-STARTED_AT="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
-START_EPOCH="$(date +%s)"
-LAUNCHER_PID=$$
-CODEX_PID=0
-EXIT_CODE=1
-RUN_STATUS="interrupted"
-META_WRITTEN=0
+old_lockdir() {
+  local mtime
+  mtime=$(stat -c '%Y' "$1" 2>/dev/null || stat -f '%m' "$1" 2>/dev/null) || return 1
+  [[ $mtime =~ ^[0-9]+$ ]] && (( $(date +%s) - mtime > 5 ))
+}
+
+acquire_lockdir() {
+  local lock=$1 timeout=$2 owner current reclaimed reaper=$1.reaping deadline=$((SECONDS + $2))
+  local marker markers
+  while :; do
+    DEFER_SIGNAL=1
+    if [[ -d $reaper ]] && old_lockdir "$reaper"; then
+      # A slow live reaper keeps its PID-named marker even after the grace period.
+      for marker in "$reaper"/*; do
+        owner=${marker##*/}
+        if [[ $owner =~ ^[1-9][0-9]*$ ]] && ! kill -0 "$owner" 2>/dev/null; then rmdir "$marker" 2>/dev/null || true; fi
+      done
+      rmdir "$reaper" 2>/dev/null || true
+    fi
+    if [[ ! -d $reaper ]] && mkdir "$lock" 2>/dev/null; then
+      (set -C; printf '%s\n' "$$" > "$lock/pid") || die "Cannot record lock owner: $lock"
+      finish_critical_section
+      return
+    fi
+    reclaimed=false
+    owner=''
+    if { IFS= read -r owner 2>/dev/null < "$lock/pid" &&
+         [[ $owner =~ ^[1-9][0-9]*$ ]] && ! kill -0 "$owner" 2>/dev/null; } ||
+       { [[ ! -e $lock/pid ]] && old_lockdir "$lock"; }; then
+      if mkdir "$reaper" 2>/dev/null && mkdir "$reaper/$$" 2>/dev/null; then
+        markers=("$reaper"/*)
+        if [[ ${#markers[@]} == 1 ]]; then
+          if [[ -n $owner ]] && IFS= read -r current 2>/dev/null < "$lock/pid" && [[ $current == "$owner" ]]; then
+            rm -f "$lock/pid"
+            rmdir "$lock" 2>/dev/null && reclaimed=true
+          elif [[ ! -e $lock/pid ]] && old_lockdir "$lock"; then
+            rmdir "$lock" 2>/dev/null && reclaimed=true
+          fi
+        fi
+        rmdir "$reaper/$$" "$reaper" 2>/dev/null || true
+      fi
+    fi
+    finish_critical_section
+    [[ $reclaimed == false ]] || continue
+    [[ $timeout -gt 0 && $SECONDS -lt $deadline ]] || die "Worker lock busy or unavailable: $lock"
+    sleep 0.1
+  done
+}
+
+json_escape() {
+  local s="$1" control escape
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//$'\t'/\\t}"
+  s="${s//$'\r'/\\r}"
+  s="${s//$'\n'/\\n}"
+  while [[ $s =~ [[:cntrl:]] ]]; do
+    control=${BASH_REMATCH[0]}
+    printf -v escape '\\u%04x' "'$control"
+    s=${s//"$control"/"$escape"}
+  done
+  printf '%s' "$s"
+}
 
 write_meta() {
-  if [[ "$META_WRITTEN" -eq 1 ]]; then
-    return
-  fi
-  META_WRITTEN=1
-
-  local finished_at end_epoch duration_sec summary_present summary_status git_dirty_after git_fp_after git_state_changed resume_json codex_pid_json
+  local finished_at end_epoch duration_sec summary_present summary_status git_state_changed resume_json
+  local git_dirty_after=null git_fp_after='' git_head_after=''
   finished_at="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
   end_epoch="$(date +%s)"
   duration_sec=$(( end_epoch - START_EPOCH ))
@@ -257,8 +336,11 @@ write_meta() {
   fi
   summary_status="$(detect_summary_status "$SUMMARY_FILE")"
 
-  git_dirty_after="$(git_dirty_count "$EXEC_WORK_DIR")"
-  git_fp_after="$(git_state_fingerprint "$EXEC_WORK_DIR")"
+  if [[ $SKIP_GIT_CHECK == 0 ]]; then
+    git_dirty_after=$(git_dirty_count "$EXEC_WORK_DIR")
+    git_head_after=$(git_head_oid "$EXEC_WORK_DIR")
+    git_fp_after=$(git_state_fingerprint "$EXEC_WORK_DIR" "$git_head_after")
+  fi
   if [[ -n "$GIT_FP_BEFORE" && -n "$git_fp_after" ]]; then
     if [[ "$GIT_FP_BEFORE" == "$git_fp_after" ]]; then
       git_state_changed="false"
@@ -275,18 +357,12 @@ write_meta() {
     resume_json="false"
   fi
 
-  if [[ "$CODEX_PID" -gt 0 ]]; then
-    codex_pid_json="$CODEX_PID"
-  else
-    codex_pid_json="null"
-  fi
-
-  cat > "$META_FILE" <<EOF
+  (set -C; cat > "${META_FILE}.tmp.$$" <<EOF
 {
   "status": "$(json_escape "$RUN_STATUS")",
   "exit_code": ${EXIT_CODE},
-  "launcher_pid": ${LAUNCHER_PID},
-  "codex_pid": ${codex_pid_json},
+  "launcher_pid": $$,
+  "codex_pid": ${CODEX_RECEIPT_PID},
   "started_at": "$(json_escape "$STARTED_AT")",
   "finished_at": "$(json_escape "$finished_at")",
   "duration_sec": ${duration_sec},
@@ -304,33 +380,161 @@ write_meta() {
   "summary_present": ${summary_present},
   "summary_status": "$(json_escape "$summary_status")",
   "git_dirty_before": ${GIT_DIRTY_BEFORE},
+  "git_head_before": "${GIT_HEAD_BEFORE}",
+  "git_head_after": "${git_head_after}",
   "git_dirty_after": ${git_dirty_after},
   "git_state_changed": ${git_state_changed}
 }
 EOF
+  ) && mv -f "${META_FILE}.tmp.$$" "$META_FILE"
 }
 
-on_signal() {
-  local sig="$1"
-  # Non-interactive bash starts async jobs with SIGINT ignored (POSIX),
-  # so always terminate the child via SIGTERM while preserving 130/143 exit codes.
-  if [[ "$CODEX_PID" -gt 0 ]] && kill -0 "$CODEX_PID" 2>/dev/null; then
-    kill -TERM "$CODEX_PID" 2>/dev/null || true
-    wait "$CODEX_PID" 2>/dev/null || true
+on_exit() {
+  local EXIT_CODE=$?
+  trap - EXIT
+  trap '' INT TERM
+  set +e
+  if [[ $CODEX_STARTED == 0 && $EXIT_CODE != 0 ]]; then
+    if [[ $WORKTREE_MODE == true ]] && in_worktree "$META_FILE"; then META_READY=0; fi
+    if [[ $WORKTREE_CREATED == true ]]; then git -C "$SOURCE_WORK_DIR" worktree remove --force "$WORKTREE_DIR"; fi
+    if [[ $BRANCH_CREATED == true ]]; then
+      git -C "$SOURCE_WORK_DIR" branch -D -- "$WORKTREE_BRANCH" >&2
+    fi
   fi
-  if [[ "$sig" == "INT" ]]; then
-    EXIT_CODE=130
-  else
-    EXIT_CODE=143
+  if [[ $META_READY == 1 ]]; then
+    if ! mkdir -p "$(dirname "$META_FILE")" || ! write_meta; then
+      echo "[CODEX-WORKER] Cannot publish receipt: $META_FILE" >&2
+      (( EXIT_CODE != 0 )) || EXIT_CODE=1
+    fi
   fi
-  RUN_STATUS="interrupted"
-  write_meta
+  release_lockdir "$WRITE_LOCK_DIR"
+  release_lockdir "$SETUP_LOCK_DIR"
   exit "$EXIT_CODE"
 }
 
-trap 'on_signal INT' INT
-trap 'on_signal TERM' TERM
+on_signal() {
+  local rc=$1 target i
+  if [[ $DEFER_SIGNAL == 1 ]]; then PENDING_SIGNAL=$rc; return 0; fi
+  trap '' INT TERM
+  RUN_STATUS=interrupted
+  if (( CODEX_PID > 0 )); then
+    target=$CODEX_PID
+    [[ $CODEX_PGID_IS_PID == 0 ]] || target=-$CODEX_PID
+    kill -TERM -- "$target" 2>/dev/null || kill -TERM "$CODEX_PID" 2>/dev/null || true
+    for ((i=0; i<25; i++)); do
+      kill -0 -- "$target" 2>/dev/null || kill -0 "$CODEX_PID" 2>/dev/null || break
+      sleep 0.2
+    done
+    if kill -0 -- "$target" 2>/dev/null; then kill -KILL -- "$target" 2>/dev/null || true; fi
+    if kill -0 "$CODEX_PID" 2>/dev/null; then kill -KILL "$CODEX_PID" 2>/dev/null || true; fi
+    wait "$CODEX_PID" 2>/dev/null || true
+  fi
+  exit "$rc"
+}
 
+finish_critical_section() {
+  DEFER_SIGNAL=0
+  if (( PENDING_SIGNAL )); then on_signal "$PENDING_SIGNAL"; fi
+}
+
+trap on_exit EXIT
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
+
+rm -f "$META_FILE"
+META_READY=1
+rm -f "$SUMMARY_FILE"
+if CODEX_BIN=$(type -P codex); then CODEX_BIN=$(canonicalize_path "$CODEX_BIN")
+elif [[ -n ${HOME:-} && -f "$HOME/.local/bin/codex" && -x "$HOME/.local/bin/codex" ]]; then CODEX_BIN=$(canonicalize_path "$HOME/.local/bin/codex")
+elif [[ -n ${HOME:-} && -f "$HOME/.codex/packages/standalone/current/bin/codex" && -x "$HOME/.codex/packages/standalone/current/bin/codex" ]]; then CODEX_BIN=$(canonicalize_path "$HOME/.codex/packages/standalone/current/bin/codex")
+else echo "[CODEX-WORKER] Could not locate codex executable" >&2; exit 127; fi
+
+verify_base() {
+  local expected actual
+  [[ $BASE_REF_EXPLICIT == 1 ]] || return 0
+  expected=$(git -C "$SOURCE_WORK_DIR" rev-parse --verify --end-of-options "${BASE_REF}^{commit}") || die "Invalid base ref: $BASE_REF"
+  actual=$(git -C "$1" rev-parse --verify "${2}^{commit}") || die "Cannot resolve $2"
+  [[ $actual == "$expected" ]] || die "$2 does not match explicit --base-ref $BASE_REF"
+}
+
+if [[ -n $GIT_COMMON_DIR ]]; then
+  SETUP_LOCK_DIR="$GIT_COMMON_DIR/codex-worker-setup.lock"
+  acquire_lockdir "$SETUP_LOCK_DIR" 20
+fi
+if [[ $WORKTREE_MODE == true ]]; then
+  [[ ! $WORKTREE_DIR -ef $SOURCE_WORK_DIR ]] || die "Worktree is the source directory"
+  if [[ -e "$WORKTREE_DIR" || -L "$WORKTREE_DIR" ]]; then
+    [[ -d "$WORKTREE_DIR" && -f "$WORKTREE_DIR/.git" ]] || die "Expected a linked Git worktree: $WORKTREE_DIR"
+    [[ $(git_dir_path "$WORKTREE_DIR" --git-common-dir) == "$GIT_COMMON_DIR" ]] || die "Worktree belongs to another repository: $WORKTREE_DIR"
+    wt_admin=$(git_dir_path "$WORKTREE_DIR" --git-dir)
+    backlink=$(cat "$wt_admin/gitdir") || die "Missing worktree registration: $WORKTREE_DIR"
+    [[ $backlink == /* ]] || backlink="$wt_admin/$backlink"
+    [[ $(canonicalize_path "$backlink") == "$WORKTREE_DIR/.git" && ! -L "$WORKTREE_DIR/.git" ]] || die "Worktree registration points elsewhere: $WORKTREE_DIR"
+    ACTIVE_WORKTREE_BRANCH=$(git -C "$WORKTREE_DIR" branch --show-current) || die "Cannot resolve worktree branch"
+    [[ -z $WORKTREE_BRANCH || $WORKTREE_BRANCH == "$ACTIVE_WORKTREE_BRANCH" ]] || die "Unexpected worktree branch: $ACTIVE_WORKTREE_BRANCH"
+    verify_base "$WORKTREE_DIR" HEAD
+  else
+    [[ -n $WORKTREE_BRANCH ]] || die "--worktree-branch is required to create a worktree"
+    [[ $(git -C "$SOURCE_WORK_DIR" check-ref-format --branch "$WORKTREE_BRANCH") == "$WORKTREE_BRANCH" ]] || die "Invalid branch: $WORKTREE_BRANCH"
+    git -C "$SOURCE_WORK_DIR" rev-parse --verify 'HEAD^{commit}' >/dev/null || die "Worktree creation requires an initial commit"
+    count=$(git_dirty_count "$SOURCE_WORK_DIR")
+    if [[ $count != null && $count != 0 ]]; then
+      echo "[CODEX-WORKER] Warning: $count uncommitted change(s) in source will be absent in the new worktree" >&2
+    fi
+    add_args=(worktree add)
+    new_branch=false
+    if git -C "$SOURCE_WORK_DIR" show-ref --verify --quiet "refs/heads/$WORKTREE_BRANCH"; then
+      verify_base "$SOURCE_WORK_DIR" "refs/heads/$WORKTREE_BRANCH"
+      add_args+=(-- "$WORKTREE_DIR" "$WORKTREE_BRANCH")
+    elif [[ $? == 1 ]]; then
+      add_args+=(-b "$WORKTREE_BRANCH" -- "$WORKTREE_DIR" "$BASE_REF")
+      new_branch=true
+    else die "Cannot check branch: $WORKTREE_BRANCH"; fi
+    DEFER_SIGNAL=1
+    if ! git -C "$SOURCE_WORK_DIR" "${add_args[@]}"; then
+      # A failing post-checkout hook can leave both the registration and branch.
+      if [[ -f "$WORKTREE_DIR/.git" && $(git_dir_path "$WORKTREE_DIR" --git-common-dir) == "$GIT_COMMON_DIR" ]]; then WORKTREE_CREATED=true; fi
+      if [[ $new_branch == true ]] && git -C "$SOURCE_WORK_DIR" show-ref --verify --quiet "refs/heads/$WORKTREE_BRANCH"; then BRANCH_CREATED=true; fi
+      finish_critical_section
+      die "Cannot add worktree: $WORKTREE_DIR"
+    fi
+    BRANCH_CREATED=$new_branch
+    WORKTREE_CREATED=true
+    ACTIVE_WORKTREE_BRANCH=$WORKTREE_BRANCH
+    finish_critical_section
+  fi
+  EXEC_WORK_DIR=$WORKTREE_DIR
+  for path in "$META_FILE" "$SUMMARY_FILE"; do
+    if [[ -L $path || $(canonicalize_path "$path") != "$path" ]]; then
+      [[ $path != "$META_FILE" ]] || META_READY=0
+      die "Checkout changed output path: $path"
+    fi
+  done
+  check_outputs "$WORKTREE_DIR"
+fi
+mkdir -p "$(dirname "$SUMMARY_FILE")" "$(dirname "$META_FILE")"
+if [[ -n $GIT_COMMON_DIR ]]; then
+  EXCLUDE_FILE="$GIT_COMMON_DIR/info/exclude"
+  mkdir -p "$GIT_COMMON_DIR/info"
+  if [[ ! -f $EXCLUDE_FILE ]] || ! tr -d '\r' < "$EXCLUDE_FILE" | grep -xF '.codex-tasks/' >/dev/null; then
+    printf '\n# Antigravity codex-worker task artifacts\n.codex-tasks/\n' >> "$EXCLUDE_FILE"
+  fi
+  if [[ $SANDBOX != read-only ]]; then
+    EXEC_GIT_DIR=$(git_dir_path "$EXEC_WORK_DIR" --git-dir) || die "Cannot resolve worktree git directory"
+    WRITE_LOCK_DIR="$EXEC_GIT_DIR/codex-worker-write.lock"
+    acquire_lockdir "$WRITE_LOCK_DIR" 0
+  fi
+  DEFER_SIGNAL=1
+  release_lockdir "$SETUP_LOCK_DIR"
+  SETUP_LOCK_DIR=""
+  finish_critical_section
+fi
+
+if [[ $SKIP_GIT_CHECK == 0 ]]; then
+  GIT_DIRTY_BEFORE=$(git_dirty_count "$EXEC_WORK_DIR")
+  GIT_HEAD_BEFORE=$(git_head_oid "$EXEC_WORK_DIR")
+  GIT_FP_BEFORE=$(git_state_fingerprint "$EXEC_WORK_DIR" "$GIT_HEAD_BEFORE")
+fi
 ARGS=("exec" "--cd" "$EXEC_WORK_DIR" "--sandbox" "$SANDBOX" "--color" "never")
 if [[ "$RESUME_LAST" -eq 1 ]]; then
   ARGS+=("resume" "--last")
@@ -344,9 +548,9 @@ fi
 if [[ -n "$REASONING_EFFORT" ]]; then
   ARGS+=("-c" "model_reasoning_effort=\"$REASONING_EFFORT\"")
 fi
-for img in "${IMAGES[@]}"; do
-  ARGS+=("--image" "$img")
-done
+if [[ ${#RESOLVED_IMAGES[@]} -gt 0 ]]; then
+  for img in "${RESOLVED_IMAGES[@]}"; do ARGS+=("--image" "$img"); done
+fi
 ARGS+=("--output-last-message" "$SUMMARY_FILE" "-")
 
 echo "[CODEX-WORKER] Binary  : $CODEX_BIN"
@@ -360,35 +564,27 @@ echo "[CODEX-WORKER] Summary : $SUMMARY_FILE"
 echo "[CODEX-WORKER] Meta    : $META_FILE"
 echo "------------------------------------------------------------"
 
-CODEX_STARTED=1
-(
-  cd "$EXEC_WORK_DIR"
-  exec "$CODEX_BIN" "${ARGS[@]}"
-) < "$SPEC_FILE" &
+set +m
+DEFER_SIGNAL=1
+if command -v setsid >/dev/null 2>&1; then
+  (cd "$EXEC_WORK_DIR" && exec setsid "$CODEX_BIN" "${ARGS[@]}") < "$SPEC_FILE" &
+  CODEX_PGID_IS_PID=1
+elif command -v perl >/dev/null 2>&1; then
+  (cd "$EXEC_WORK_DIR" && exec perl -MPOSIX=setsid -e 'defined POSIX::setsid() or die $!; exec @ARGV' -- "$CODEX_BIN" "${ARGS[@]}") < "$SPEC_FILE" &
+  CODEX_PGID_IS_PID=1
+else
+  (cd "$EXEC_WORK_DIR" && exec "$CODEX_BIN" "${ARGS[@]}") < "$SPEC_FILE" &
+fi
 CODEX_PID=$!
+CODEX_RECEIPT_PID=$CODEX_PID
+CODEX_STARTED=1
+finish_critical_section
 
-set +e
-wait "$CODEX_PID"
-EXIT_CODE=$?
-set -e
-
-if [[ "$EXIT_CODE" -ne 0 ]]; then
-  RUN_STATUS="failed"
-elif [[ -s "$SUMMARY_FILE" ]]; then
-  RUN_STATUS="completed"
-else
-  RUN_STATUS="completed_no_summary"
-fi
-
-write_meta
-
-echo "------------------------------------------------------------"
-if [[ "$EXIT_CODE" -ne 0 ]]; then
-  echo "[CODEX-WORKER] Codex exited with non-zero code: $EXIT_CODE (receipt: $META_FILE)" >&2
-  exit "$EXIT_CODE"
-fi
-if [[ ! -s "$SUMMARY_FILE" ]]; then
-  echo "[CODEX-WORKER] Warning: Codex exited 0, but summary file was missing or empty: $SUMMARY_FILE (receipt: $META_FILE)" >&2
-else
-  echo "[CODEX-WORKER] Completed successfully ($(detect_summary_status "$SUMMARY_FILE")). Summary: $SUMMARY_FILE | Meta: $META_FILE"
-fi
+rc=0
+wait "$CODEX_PID" || rc=$?
+CODEX_PID=0
+if (( rc )); then RUN_STATUS=failed
+elif [[ -s "$SUMMARY_FILE" ]]; then RUN_STATUS=completed
+else RUN_STATUS=completed_no_summary; fi
+echo "[CODEX-WORKER] $RUN_STATUS (exit $rc). Receipt: $META_FILE"
+exit "$rc"

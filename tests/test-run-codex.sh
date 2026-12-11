@@ -1,0 +1,414 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+launcher="$(cd "$(dirname "$0")/../scripts" && pwd -P)/run-codex.sh"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cd "$tmp"
+tmp=$(pwd -P)
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
+export GIT_AUTHOR_NAME=worker GIT_AUTHOR_EMAIL=worker@example.invalid
+export GIT_COMMITTER_NAME=$GIT_AUTHOR_NAME GIT_COMMITTER_EMAIL=$GIT_AUTHOR_EMAIL
+repo="$tmp/source repo"
+spec="$tmp/spec"
+summary="$tmp/out/task-summary.md"
+meta="$tmp/out/task-meta.json"
+mkdir -p "$tmp/bin" "$tmp/out"
+printf 'spec with UTF-8: π\n' > "$spec"
+export REAL_GIT
+REAL_GIT=$(command -v git)
+export PATH="$tmp/bin:$PATH"
+cat > "$tmp/bin/git" <<'MOCK'
+#!/usr/bin/env bash
+if [[ -n ${GIT_CALL_LOG:-} ]]; then echo called >> "$GIT_CALL_LOG"; fi
+case " $* " in
+  *" ${FAIL_GIT:-__unused__} "*) exit 77 ;;
+  *" worktree add "*)
+    if [[ ${INTERRUPT_ADD:-0} == 1 ]]; then
+      "$REAL_GIT" "$@" || exit $?
+      kill -TERM "$PPID"
+      exit 0
+    fi ;;
+esac
+exec "$REAL_GIT" "$@"
+MOCK
+cat > "$tmp/bin/codex" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ -n ${ARGV_FILE:-} ]]; then printf '%s\0' "$@" > "$ARGV_FILE"; fi
+if [[ ${ACTION:-} == broken-pipe ]]; then exec 0<&-; sleep 0.2; exit 42; fi
+image=""
+while (( $# )); do
+  case "$1" in
+    --cd) [[ "$PWD" == "$2" ]]; shift ;;
+    --output-last-message) output=$2; shift ;;
+    --image) image=$2; shift ;;
+  esac
+  shift
+done
+[[ $image == "${EXPECT_IMAGE:-}" ]]
+[[ $(cat) == 'spec with UTF-8: π' ]]
+case ${ACTION:-noop} in
+  dirty) printf 'edit\n' >> tracked ;;
+  untracked) printf 'updated\n' > "$FILENAME" ;;
+  mode) chmod 700 "$FILENAME" ;;
+  link) ln -sfn beta "$FILENAME" ;;
+  commit) printf 'commit\n' >> tracked; git add tracked; git commit -qm mock ;;
+  hold) echo ready > "$READY"; for ((i=0;i<200;i++)); do [[ ! -f $RELEASE ]] || break; sleep 0.05; done ;;
+  signal)
+    exec python3 - "$READY" "$MARKER" <<'PY'
+import os, signal, sys, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+child = os.fork()
+if child == 0:
+    time.sleep(12)
+    Path(sys.argv[2]).touch()
+    os._exit(0)
+Path(sys.argv[1]).write_text(f"{os.getpid()} {child}\n")
+while True:
+    signal.pause()
+PY
+    ;;
+  fail) exit 42 ;;
+  silent) exit 0 ;;
+esac
+printf '%s\n' "${HEADER-STATUS: DONE}" > "$output"
+MOCK
+chmod +x "$tmp/bin/"*
+new_repo() {
+  git init -q "$1"
+  printf 'baseline\n' > "$1/tracked"
+  git -C "$1" add tracked
+  git -C "$1" commit -qm initial
+}
+fail() { echo "FAIL: $*" >&2; cat "$tmp/log" >&2; exit 1; }
+expect_rc() {
+  local expected=$1 actual=0
+  shift
+  "$@" > "$tmp/log" 2>&1 || actual=$?
+  [[ $expected == "$actual" ]] || fail "$* returned $actual, expected $expected"
+}
+receipt() {
+  python3 - "$meta" "$1" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding='utf-8') as f:
+    r = json.load(f)
+assert eval(sys.argv[2], {'r': r}), r
+PY
+}
+wait_ready() {
+  local i
+  for ((i=0; i<200; i++)); do [[ ! -s $1 ]] || return 0; sleep 0.05; done
+  fail "timed out waiting for $1"
+}
+
+model=$'test\001\b\f\t\r\n"\\model'
+check_resume() {
+  ARGV_FILE="$tmp/argv" expect_rc 0 "$@"
+  python3 - "$tmp/argv" "$meta" "$model" <<'PY'
+import json, os, sys
+from pathlib import Path
+args = Path(sys.argv[1]).read_bytes().split(b'\0')[:-1]
+with open(sys.argv[2], encoding='utf-8') as f:
+    r = json.load(f)
+assert r['resume_last'] is True and r['model'] == sys.argv[3] and r['reasoning_effort'] == 'high'
+assert args[args.index(b'resume') + 1] == b'--last'
+assert args[args.index(b'--model') + 1] == os.fsencode(sys.argv[3])
+assert args[args.index(b'-c') + 1] == b'model_reasoning_effort="high"'
+PY
+}
+check_skip() {
+  GIT_CALL_LOG="$tmp/git-calls" expect_rc 0 "$@"
+  [[ ! -e $tmp/git-calls ]] || fail 'skip mode invoked Git'
+  receipt 'r["git_head_before"] == r["git_head_after"] == "" and r["git_dirty_before"] is r["git_dirty_after"] is r["git_state_changed"] is None'
+}
+
+new_repo "$repo"
+run=("$launcher" --spec-file "$spec" --summary-file "$summary" --work-dir "$repo")
+ACTION=dirty expect_rc 0 "${run[@]}"
+receipt 'r["status"] == "completed" and r["summary_status"] == "DONE" and r["git_state_changed"] is True and r["codex_pid"] > 0 and r["git_head_before"] == r["git_head_after"] and len(r["git_head_after"]) >= 40'
+echo 'ok - in-place run, empty images and JSON receipt'
+check_resume "${run[@]}" --resume-last --model "$model" --reasoning-effort high
+
+wt="$tmp/nested/linked worktree"
+worktree=(--worktree-dir "$wt" --worktree-branch worker)
+for option in --spec-file --summary-file --meta-file --work-dir --worktree-dir --worktree-branch --base-ref --sandbox --model --reasoning-effort --image; do
+  expect_rc 2 "${run[@]}" "${worktree[@]}" "$option"
+done
+expect_rc 2 "${run[@]}" "${worktree[@]}" --image absent
+expect_rc 2 "${run[@]}" "${worktree[@]}" --sandbox illegal
+expect_rc 2 "${run[@]}" "${worktree[@]}" --reasoning-effort wrong
+expect_rc 2 "${run[@]}" "${worktree[@]}" --spec-file "$tmp"
+expect_rc 2 "${run[@]}" "${worktree[@]}" --work-dir "$tmp/absent"
+expect_rc 2 "${run[@]}" "${worktree[@]}" --skip-git-check
+expect_rc 2 "${run[@]}" --worktree-branch worker
+expect_rc 2 "${run[@]}" --base-ref HEAD
+saved_meta=$(cat "$meta")
+for option in --summary-file --meta-file; do
+  expect_rc 2 "${run[@]}" "${worktree[@]}" "$option" "$wt/nested/output"
+  expect_rc 2 "${run[@]}" "${worktree[@]}" "$option" "$wt"
+done
+git -C "$repo" config core.ignorecase true
+expect_rc 2 "${run[@]}" "${worktree[@]}" --meta-file "$tmp/nested/LINKED WORKTREE/meta"
+git -C "$repo" config --unset core.ignorecase
+[[ $(cat "$meta") == "$saved_meta" && -f $summary ]] || fail 'worktree output validation changed artifacts'
+[[ ! -e $wt && -z $(git -C "$repo" branch --list worker) ]] || fail 'invalid arguments created a worktree'
+echo 'ok - argument and image validation precedes setup'
+
+saved=$(cat "$summary")
+expect_rc 2 "${run[@]}" --summary-file "$spec"
+expect_rc 2 "${run[@]}" --meta-file "$spec"
+expect_rc 2 "${run[@]}" --meta-file "$summary"
+expect_rc 2 "${run[@]}" --summary-file "$repo/tracked"
+expect_rc 2 "${run[@]}" --meta-file "$repo/tracked"
+ln -s "$repo" alias
+expect_rc 2 "${run[@]}" --summary-file "$tmp/alias/tracked"
+expect_rc 2 "${run[@]}" --summary-file "$tmp/nonexistent/../spec"
+[[ $(cat "$spec") == 'spec with UTF-8: π' && $(cat "$summary") == "$saved" && $(tail -1 "$repo/tracked") == edit ]] || fail 'path guard clobbered a file'
+echo 'ok - output collisions and tracked files preserved'
+
+touch 'relative image'
+EXPECT_IMAGE="$tmp/relative image" expect_rc 0 "${run[@]}" "${worktree[@]}" --image 'relative image'
+receipt 'r["worktree_created"] and r["worktree_branch"] == "worker"'
+expect_rc 0 "${run[@]}" "${worktree[@]}" --base-ref HEAD
+receipt 'not r["worktree_created"]'
+mkdir "$tmp/copy"
+cp "$wt/.git" "$tmp/copy/.git"
+expect_rc 2 "${run[@]}" --worktree-dir "$tmp/copy" --worktree-branch worker
+expect_rc 2 "${run[@]}" --worktree-dir "$repo"
+new_repo "$tmp/foreign"
+git -C "$tmp/foreign" branch -m worker
+expect_rc 2 "${run[@]}" --worktree-dir "$tmp/foreign" --worktree-branch worker
+git -C "$tmp/foreign" worktree add -qb foreign "$tmp/foreign-linked"
+expect_rc 2 "${run[@]}" --worktree-dir "$tmp/foreign-linked" --worktree-branch foreign
+expect_rc 2 "${run[@]}" --worktree-dir "$wt" --worktree-branch WORKER
+git -C "$repo" commit --allow-empty -qm 'advance base'
+expect_rc 2 "${run[@]}" "${worktree[@]}" --base-ref HEAD
+git -C "$repo" branch existing HEAD~1
+expect_rc 2 "${run[@]}" --worktree-dir "$tmp/other" --worktree-branch existing --base-ref HEAD
+expect_rc 0 "${run[@]}" --worktree-dir "$tmp/other" --worktree-branch existing --base-ref HEAD~1
+echo 'ok - physical image paths, worktree ownership, branch and explicit base checks'
+
+# Fail Git directory discovery for the write lock, after successful worktree add.
+FAIL_GIT=--git-dir expect_rc 2 "${run[@]}" --worktree-dir "$tmp/rollback" --worktree-branch doomed
+[[ ! -e $tmp/rollback && -z $(git -C "$repo" branch --list doomed) ]] || fail 'setup rollback incomplete'
+[[ $(git -C "$repo" worktree list --porcelain) != *"$tmp/rollback"* ]] || fail 'registration survived rollback'
+receipt 'r["status"] == "failed" and r["codex_pid"] is None and r["worktree_created"]'
+git -C "$repo" branch retained
+retained_tip=$(git -C "$repo" rev-parse refs/heads/retained)
+FAIL_GIT=--git-dir expect_rc 2 "${run[@]}" --worktree-dir "$tmp/rollback" --worktree-branch retained
+[[ ! -e $tmp/rollback && $(git -C "$repo" rev-parse refs/heads/retained) == "$retained_tip" ]] || fail 'rollback damaged existing branch'
+receipt 'r["worktree_created"] and r["codex_pid"] is None'
+INTERRUPT_ADD=1 expect_rc 143 "${run[@]}" --worktree-dir "$tmp/rollback" --worktree-branch doomed
+receipt 'r["status"] == "interrupted" and r["codex_pid"] is None'
+printf '#!/bin/sh\nexit 1\n' > "$repo/.git/hooks/post-checkout"
+chmod +x "$repo/.git/hooks/post-checkout"
+expect_rc 2 "${run[@]}" --worktree-dir "$tmp/rollback" --worktree-branch doomed
+rm "$repo/.git/hooks/post-checkout"
+[[ ! -e $tmp/rollback && -z $(git -C "$repo" branch --list doomed) ]] || fail 'interrupted or partial add survived rollback'
+echo 'ok - failed setup replaces stale receipt and rolls back branch and worktree'
+
+export FILENAME=$'untracked\n spaced'
+printf 'initial\n' > "$repo/$FILENAME"
+ACTION=untracked expect_rc 0 "${run[@]}"
+receipt 'r["git_state_changed"] is True and r["git_dirty_before"] == r["git_dirty_after"]'
+ACTION=mode expect_rc 0 "${run[@]}"
+receipt 'r["git_state_changed"] is True'
+FILENAME="link"
+ln -s alpha "$repo/link"
+ACTION="link" expect_rc 0 "${run[@]}"
+receipt 'r["git_state_changed"] is True'
+ACTION=commit expect_rc 0 "${run[@]}" "${worktree[@]}"
+receipt 'r["git_state_changed"] is True and r["git_head_before"] != r["git_head_after"] and r["git_dirty_before"] == r["git_dirty_after"] == 0'
+for git_arg in diff --others hash-object status; do
+  FAIL_GIT=$git_arg expect_rc 0 "${run[@]}"
+  receipt 'r["git_state_changed"] is None'
+done
+git init -q "$tmp/unborn"
+expect_rc 0 "${run[@]}" --work-dir "$tmp/unborn"
+receipt 'r["git_head_before"] == r["git_head_after"] == "UNBORN" and r["git_state_changed"] is False'
+echo 'ok - untracked contents, modes, symlinks, clean commits, unborn HEAD and Git errors'
+
+check_header() {
+  HEADER=$1 expect_rc 0 "${run[@]}"
+  receipt "r['summary_status'] == '$2'"
+}
+check_header 'STATUS: DONE (previously BLOCKED)' DONE
+check_header '**STATUS:** **BLOCKED**.' BLOCKED
+check_header "STATUS: \`DONE\`" DONE
+check_header 'status: done' DONE
+check_header $'# __sTaTuS__: __blocked__, later DONE\r\nSTATUS: DONE' BLOCKED
+check_header 'STATUS: DONEish' UNKNOWN
+check_header 'no status header' UNKNOWN
+check_header "$(printf 'line\n%.0s' {1..15})"$'\nSTATUS: DONE' UNKNOWN
+ACTION=silent expect_rc 0 "${run[@]}"
+receipt 'r["summary_status"] == "NONE" and r["status"] == "completed_no_summary"'
+ACTION=fail expect_rc 42 "${run[@]}"
+receipt 'r["status"] == "failed" and r["exit_code"] == 42'
+echo 'ok - summary parser, missing summary and nonzero Codex exit'
+
+parallel="$tmp/parallel"
+new_repo "$parallel"
+ex="$parallel/.git/info/exclude"
+rm -f "$ex"
+for n in 5 1 2 3; do
+  pids=()
+  for ((i=1;i<=n;i++)); do
+    "${run[@]}" --work-dir "$parallel" --summary-file "$tmp/out/$i.md" --worktree-dir "$tmp/p$i" --worktree-branch "p$i" > "$tmp/p$i.log" 2>&1 &
+    pids+=("$!")
+  done
+  for pid in "${pids[@]}"; do wait "$pid" || { cat "$tmp"/p*.log >&2; fail 'parallel worker failed'; }; done
+  [[ $(grep -cxF '.codex-tasks/' "$ex") == 1 ]] || fail 'duplicate exclusion'
+  # Exercise concurrent first registration at every supported fan-out.
+  rm "$ex"
+done
+printf '.codex-tasks/\r\n' > "$ex"
+expect_rc 0 "${run[@]}" --work-dir "$parallel"
+[[ $(wc -l < "$ex") -eq 1 ]] || fail 'duplicate CRLF exclusion'
+mkdir "$parallel/subdir"
+printf 'keep me\n' > "$ex"
+check_skip "${run[@]}" --work-dir "$parallel/subdir" --skip-git-check
+[[ $(cat "$ex") == 'keep me' ]] || fail 'skip-git-check mutated parent exclude'
+echo 'ok - 1/2/3/5 parallel workers, CRLF and skip-git-check'
+
+export READY="$tmp/ready" RELEASE="$tmp/released"
+ACTION=hold "${run[@]}" "${worktree[@]}" > "$tmp/holder.log" 2>&1 &
+holder=$!
+wait_ready "$READY"
+expect_rc 2 "${run[@]}" "${worktree[@]}" --summary-file "$tmp/second.md"
+expect_rc 0 "${run[@]}" "${worktree[@]}" --sandbox read-only --summary-file "$tmp/reader.md"
+touch "$RELEASE"
+wait "$holder"
+receipt 'r["status"] == "completed"'
+lock=$(git -C "$wt" rev-parse --git-dir)/codex-worker-write.lock
+mkdir "$lock"
+echo 2147483647 > "$lock/pid"
+expect_rc 0 "${run[@]}" "${worktree[@]}"
+[[ ! -e $lock ]] || fail 'stale write lock survived'
+mkdir "$lock"
+expect_rc 2 "${run[@]}" "${worktree[@]}"
+mkdir "$lock.reaping"
+mkdir "$lock.reaping/$$"
+touch -t 200001010000 "$lock" "$lock.reaping"
+expect_rc 2 "${run[@]}" "${worktree[@]}"
+[[ -d $lock.reaping/$$ ]] || fail 'live reaper lost ownership'
+rmdir "$lock.reaping/$$"
+touch -t 200001010000 "$lock.reaping"
+expect_rc 0 "${run[@]}" "${worktree[@]}"
+[[ ! -e $lock && ! -e $lock.reaping ]] || fail 'orphaned lock or reaper survived'
+echo 'ok - active writer exclusion, read-only coexistence and stale lock recovery'
+
+export READY="$tmp/signal-ready" MARKER="$tmp/late-write"
+ACTION=signal "${run[@]}" "${worktree[@]}" > "$tmp/signal.log" 2>&1 &
+worker=$!
+wait_ready "$READY"
+read -r parent child < "$READY"
+start=$SECONDS
+kill -TERM "$worker"
+python3 - "$worker" "$parent" <<'PYTHON' &
+import os, signal, sys, time
+time.sleep(10)
+try:
+    os.kill(int(sys.argv[1]), signal.SIGKILL)
+    os.killpg(int(sys.argv[2]), signal.SIGKILL)
+except ProcessLookupError:
+    pass
+PYTHON
+watchdog=$!
+rc=0
+wait "$worker" || rc=$?
+kill "$watchdog" 2>/dev/null || true
+wait "$watchdog" 2>/dev/null || true
+[[ $rc == 143 && $((SECONDS - start)) -le 9 ]] || fail "unbounded or incorrect TERM exit ($rc)"
+receipt "r['status'] == 'interrupted' and r['exit_code'] == 143 and r['codex_pid'] == $parent"
+for pid in "$parent" "$child"; do
+  state=$(ps -o stat= -p "$pid" || true)
+  [[ -z $state || $state == *Z* ]] || fail "process $pid survived shutdown"
+done
+[[ ! -e $MARKER && ! -e $lock ]] || fail 'interrupted process wrote a late marker or leaked a lock'
+echo 'ok - bounded process-group termination and interrupted receipt'
+
+fallback_home="$tmp/fallback-home"
+mkdir -p "$fallback_home/.local/bin" "$tmp/no-codex-bin"
+cp "$tmp/bin/codex" "$fallback_home/.local/bin/codex"
+chmod +x "$fallback_home/.local/bin/codex"
+ln -s "$REAL_GIT" "$tmp/no-codex-bin/git"
+clean_path="$tmp/no-codex-bin"
+IFS=':' read -ra _pdirs <<< "$PATH"
+for _d in "${_pdirs[@]}"; do
+  [[ -n $_d && ! -x "$_d/codex" ]] || continue
+  clean_path="$clean_path:$_d"
+done
+HOME="$fallback_home" PATH="$clean_path" expect_rc 0 "$launcher" --spec-file "$spec" --summary-file "$summary" --work-dir "$repo"
+receipt 'r["status"] == "completed" and r["summary_status"] == "DONE"'
+[[ $(cat "$tmp/log") == *"Binary  : $fallback_home/.local/bin/codex"* ]] || fail 'did not fall back to ~/.local/bin/codex'
+echo 'ok - fallback to ~/.local/bin/codex when absent from PATH'
+
+if command -v pwsh >/dev/null 2>&1 && [[ $(uname -s) != *NT* ]]; then
+  psbase=(pwsh -NoProfile -File "${launcher%.sh}.ps1" -SpecFile "$spec" -WorkDir "$repo")
+  psrun=("${psbase[@]}" -SummaryFile "$summary")
+  check_skip "${psrun[@]}" -SkipGitCheck
+  check_resume "${psrun[@]}" -ResumeLast -Model "$model" -ReasoningEffort high
+  ln -s "$tmp/missing" "$tmp/dangling"
+  expect_rc 2 "${psrun[@]}" -WorktreeDir "$tmp/dangling" -WorktreeBranch dangling
+  [[ ! -e $tmp/missing ]] || fail 'PowerShell followed a dangling worktree link'
+  expect_rc 2 "${psbase[@]}" -SummaryFile "$tmp/absent/"
+  [[ $(cat "$tmp/log") != *'Receipt:'* ]] || fail 'PowerShell advertised a receipt on validation failure'
+  ln -s loop "$tmp/loop"
+  expect_rc 2 "${psbase[@]}" -SummaryFile "$tmp/loop/output"
+  git -C "$repo" config core.ignorecase true
+  expect_rc 2 "${psrun[@]}" -MetaFile "$repo/TRACKED"
+  expect_rc 2 "${psbase[@]}" -SummaryFile "$tmp/PS-WT/summary" -WorktreeDir "$tmp/ps-wt" -WorktreeBranch ps-wt
+  expect_rc 2 "${psrun[@]}" -MetaFile "$tmp/ps-wt/nested/meta" -WorktreeDir "$tmp/ps-wt" -WorktreeBranch ps-wt
+  git -C "$repo" config --unset core.ignorecase
+  [[ ! -e $tmp/ps-wt && ! -e $tmp/PS-WT ]] || fail 'PowerShell resurrected worktree directory'
+  python3 -c 'print("x" * 1024**2)' > "$tmp/large-spec"
+  ACTION=broken-pipe expect_rc 42 pwsh -NoProfile -File "${launcher%.sh}.ps1" -SpecFile "$tmp/large-spec" -WorkDir "$repo" -SummaryFile "$summary" -SkipGitCheck
+  receipt 'r["exit_code"] == 42 and r["status"] == "failed"'
+  EXPECT_IMAGE="$tmp/relative image" ACTION=dirty expect_rc 0 "${psrun[@]}" -WorktreeDir "$wt" -WorktreeBranch worker -Image 'relative image'
+  receipt 'r["status"] == "completed" and r["summary_status"] == "DONE" and r["git_state_changed"] is True and r["codex_pid"] > 0'
+  FILENAME='PS untracked' ACTION=untracked expect_rc 0 "${psrun[@]}"
+  FILENAME='PS untracked' ACTION=mode HEADER='**STATUS:** **blocked**.' expect_rc 0 "${psrun[@]}"
+  receipt 'r["git_state_changed"] is True and r["summary_status"] == "BLOCKED"'
+  FAIL_GIT=hash-object expect_rc 0 "${psrun[@]}"
+  receipt 'r["git_state_changed"] is None'
+  expect_rc 2 "${psrun[@]}" -MetaFile "$repo/tracked"
+  expect_rc 2 "${psrun[@]}" -WorktreeDir "$tmp/foreign-linked"
+  FAIL_GIT=--git-dir expect_rc 2 "${psrun[@]}" -WorktreeDir "$tmp/rollback-ps" -WorktreeBranch doomed-ps
+  [[ ! -e $tmp/rollback-ps && -z $(git -C "$repo" branch --list doomed-ps) ]] || fail 'PowerShell rollback incomplete'
+  receipt 'r["status"] == "failed" and r["codex_pid"] is None'
+  FAIL_GIT=--git-dir expect_rc 2 "${psrun[@]}" -WorktreeDir "$tmp/rollback-ps" -WorktreeBranch retained
+  [[ ! -e $tmp/rollback-ps && $(git -C "$repo" rev-parse refs/heads/retained) == "$retained_tip" ]] || fail 'PowerShell rollback damaged existing branch'
+  receipt 'r["worktree_created"] and r["codex_pid"] is None'
+  rm "$READY" "$RELEASE"
+  ACTION=hold "${psrun[@]}" -WorktreeDir "$wt" > "$tmp/ps-holder.log" 2>&1 &
+  holder=$!
+  wait_ready "$READY"
+  expect_rc 2 "${psbase[@]}" -WorktreeDir "$wt" -SummaryFile "$tmp/ps-second.md"
+  touch "$RELEASE"
+  wait "$holder"
+  receipt 'r["status"] == "completed"'
+  # Stop the PowerShell pipeline itself, as Ctrl+C does, while a writer holds the lock.
+  rm "$READY" "$RELEASE"
+  cat > "$tmp/stop.ps1" <<'PS'
+param($Launcher, $Spec, $Summary, $Dir, $Model)
+$ErrorActionPreference = 'Stop'
+$worker = [PowerShell]::Create()
+try {
+    [void]$worker.AddCommand($Launcher).AddParameter('SpecFile', $Spec).AddParameter('SummaryFile', $Summary).AddParameter('WorkDir', $Dir).AddParameter('Model', $Model)
+    $task = $worker.BeginInvoke()
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    while (-not [IO.File]::Exists($env:READY)) {
+        if ($task.IsCompleted -or $timer.Elapsed.TotalSeconds -gt 10) { throw 'PowerShell writer failed to start' }
+        [Threading.Thread]::Sleep(50)
+    }
+    $worker.Stop()
+} finally { $worker.Dispose() }
+PS
+  ACTION=hold expect_rc 0 pwsh -NoProfile -File "$tmp/stop.ps1" "${launcher%.sh}.ps1" "$spec" "$summary" "$wt" "$model"
+  receipt 'len(r) == 25 and r["status"] == "interrupted" and r["exit_code"] == 130 and r["git_state_changed"] is False'
+  [[ ! -e $lock ]] || fail 'stopped PowerShell writer leaked a lock'
+  echo 'ok - PowerShell process, receipt, fingerprint, ownership, rollback and write lock'
+fi
