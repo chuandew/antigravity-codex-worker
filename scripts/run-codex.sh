@@ -22,6 +22,24 @@ RESOLVED_IMAGES=()
 
 die() { echo "[CODEX-WORKER] $*" >&2; exit 2; }
 
+usage() {
+  cat <<'EOF'
+Usage: run-codex.sh --spec-file FILE --summary-file FILE [options]
+
+  --work-dir DIR          Source directory (default: current directory)
+  --meta-file FILE        JSON receipt (default: derived from summary file)
+  --worktree-dir DIR      Create or reuse an isolated Git worktree
+  --worktree-branch NAME  Branch for the worktree (required for creation)
+  --base-ref REF          Base for a new branch (default: HEAD)
+  --sandbox MODE          read-only, workspace-write (default), danger-full-access
+  --model MODEL           Override the Codex model
+  --reasoning-effort LVL  Override the model's reasoning effort
+  --resume-last           Resume the last session
+  --skip-git-check        Skip Git checks (in-place only)
+  --image FILE            Attach an image (repeatable)
+  -h, --help              Show this help and exit
+EOF
+}
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -29,6 +47,7 @@ while [[ $# -gt 0 ]]; do
       [[ $# -ge 2 ]] || die "Missing value for $1" ;;
   esac
   case "$1" in
+    -h|--help)          usage; exit 0 ;;
     --spec-file)        SPEC_FILE="$2"; shift 2 ;;
     --summary-file)     SUMMARY_FILE="$2"; shift 2 ;;
     --meta-file)        META_FILE="$2"; shift 2 ;;
@@ -44,6 +63,7 @@ while [[ $# -gt 0 ]]; do
     --image)            IMAGES+=("$2"); shift 2 ;;
     *)
       echo "[CODEX-WORKER] Unknown option: $1" >&2
+      usage >&2
       exit 2
       ;;
   esac
@@ -233,6 +253,7 @@ BRANCH_CREATED=false
 ACTIVE_WORKTREE_BRANCH=""
 SETUP_LOCK_DIR=""
 WRITE_LOCK_DIR=""
+SPEC_STDIN_TMP=""
 META_READY=0
 CODEX_STARTED=0
 CODEX_PID=0
@@ -394,6 +415,7 @@ on_exit() {
   trap - EXIT
   trap '' INT TERM
   set +e
+  [[ -z $SPEC_STDIN_TMP ]] || rm -f "$SPEC_STDIN_TMP"
   if [[ $CODEX_STARTED == 0 && $EXIT_CODE != 0 ]]; then
     if [[ $WORKTREE_MODE == true ]] && in_worktree "$META_FILE"; then META_READY=0; fi
     if [[ $WORKTREE_CREATED == true ]]; then git -C "$SOURCE_WORK_DIR" worktree remove --force "$WORKTREE_DIR"; fi
@@ -564,16 +586,34 @@ echo "[CODEX-WORKER] Summary : $SUMMARY_FILE"
 echo "[CODEX-WORKER] Meta    : $META_FILE"
 echo "------------------------------------------------------------"
 
+INPUT_SPEC_FILE="$SPEC_FILE"
+if ! grep -Eiq 'STATUS:[[:space:]]*DONE' "$SPEC_FILE"; then
+  spec_tmpdir=${TMPDIR:-/tmp}
+  spec_tmpdir=${spec_tmpdir%/}
+  DEFER_SIGNAL=1
+  SPEC_STDIN_TMP=$(mktemp "${spec_tmpdir:-/tmp}/codex-worker-spec.XXXXXX")
+  finish_critical_section
+  cat "$SPEC_FILE" - > "$SPEC_STDIN_TMP" <<'EOF'
+
+
+---
+[Codex Worker Output Contract]
+Begin your final response with a single status line: strictly `STATUS: DONE` or `STATUS: BLOCKED`.
+EOF
+  INPUT_SPEC_FILE="$SPEC_STDIN_TMP"
+  echo "[CODEX-WORKER] Note    : appended STATUS: DONE | BLOCKED contract to stdin (spec unchanged)"
+fi
+
 set +m
 DEFER_SIGNAL=1
 if command -v setsid >/dev/null 2>&1; then
-  (cd "$EXEC_WORK_DIR" && exec setsid "$CODEX_BIN" "${ARGS[@]}") < "$SPEC_FILE" &
+  (cd "$EXEC_WORK_DIR" && exec setsid "$CODEX_BIN" "${ARGS[@]}") < "$INPUT_SPEC_FILE" &
   CODEX_PGID_IS_PID=1
 elif command -v perl >/dev/null 2>&1; then
-  (cd "$EXEC_WORK_DIR" && exec perl -MPOSIX=setsid -e 'defined POSIX::setsid() or die $!; exec @ARGV' -- "$CODEX_BIN" "${ARGS[@]}") < "$SPEC_FILE" &
+  (cd "$EXEC_WORK_DIR" && exec perl -MPOSIX=setsid -e 'defined POSIX::setsid() or die $!; exec @ARGV' -- "$CODEX_BIN" "${ARGS[@]}") < "$INPUT_SPEC_FILE" &
   CODEX_PGID_IS_PID=1
 else
-  (cd "$EXEC_WORK_DIR" && exec "$CODEX_BIN" "${ARGS[@]}") < "$SPEC_FILE" &
+  (cd "$EXEC_WORK_DIR" && exec "$CODEX_BIN" "${ARGS[@]}") < "$INPUT_SPEC_FILE" &
 fi
 CODEX_PID=$!
 CODEX_RECEIPT_PID=$CODEX_PID

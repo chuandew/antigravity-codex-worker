@@ -12,10 +12,21 @@ export GIT_AUTHOR_NAME=worker GIT_AUTHOR_EMAIL=worker@example.invalid
 export GIT_COMMITTER_NAME=$GIT_AUTHOR_NAME GIT_COMMITTER_EMAIL=$GIT_AUTHOR_EMAIL
 repo="$tmp/source repo"
 spec="$tmp/spec"
+plain_spec="$tmp/no-contract-spec"
 summary="$tmp/out/task-summary.md"
 meta="$tmp/out/task-meta.json"
-mkdir -p "$tmp/bin" "$tmp/out"
-printf 'spec with UTF-8: π\n' > "$spec"
+mkdir -p "$tmp/bin" "$tmp/out" "$tmp/tdir"
+printf 'spec with UTF-8: π\nSTATUS: DONE\n' > "$spec"
+export EXPECTED_SPEC="$tmp/expected-spec"
+cp "$spec" "$EXPECTED_SPEC"
+printf 'plain spec without status' > "$plain_spec"
+cat > "$tmp/expected-stdin" <<'EOF'
+plain spec without status
+
+---
+[Codex Worker Output Contract]
+Begin your final response with a single status line: strictly `STATUS: DONE` or `STATUS: BLOCKED`.
+EOF
 export REAL_GIT
 REAL_GIT=$(command -v git)
 export PATH="$tmp/bin:$PATH"
@@ -48,7 +59,7 @@ while (( $# )); do
   shift
 done
 [[ $image == "${EXPECT_IMAGE:-}" ]]
-[[ $(cat) == 'spec with UTF-8: π' ]]
+if [[ -n ${STDIN_FILE:-} ]]; then cat > "$STDIN_FILE"; else cmp - "$EXPECTED_SPEC"; fi
 case ${ACTION:-noop} in
   dirty) printf 'edit\n' >> tracked ;;
   untracked) printf 'updated\n' > "$FILENAME" ;;
@@ -124,9 +135,45 @@ check_skip() {
   [[ ! -e $tmp/git-calls ]] || fail 'skip mode invoked Git'
   receipt 'r["git_head_before"] == r["git_head_after"] == "" and r["git_dirty_before"] is r["git_dirty_after"] is r["git_state_changed"] is None'
 }
+check_passthrough() {
+  STDIN_FILE="$tmp/stdin" expect_rc 0 "$@"
+  cmp "$EXPECTED_SPEC" "$tmp/stdin" || fail 'contracted stdin changed'
+  cmp "$EXPECTED_SPEC" "$spec" || fail 'contracted spec changed'
+  [[ $(cat "$tmp/log") != *'appended STATUS:'* ]] || fail 'unexpected contract note'
+}
+check_append() {
+  TMPDIR="$tmp/tdir/" STDIN_FILE="$tmp/stdin" expect_rc 0 "$@"
+  cmp "$tmp/expected-stdin" "$tmp/stdin" || fail 'incorrect stdin contract'
+  printf 'plain spec without status' | cmp - "$plain_spec" || fail 'plain spec changed'
+  grep -Fq '[CODEX-WORKER] Note    : appended STATUS: DONE | BLOCKED contract to stdin (spec unchanged)' "$tmp/log" || fail 'missing contract note'
+  if compgen -G "$tmp/tdir/codex-worker-spec.*" >/dev/null; then fail 'stdin temp file leaked'; fi
+}
+
+for option in -h --help; do
+  expect_rc 0 "$launcher" "$option"
+  grep -Fq -- '--work-dir' "$tmp/log" || fail "missing --work-dir for $option"
+  grep -Fq -- '--spec-file' "$tmp/log" || fail "missing --spec-file for $option"
+  expect_rc 0 "$launcher" --summary-file "$summary" --meta-file "$meta" "$option"
+  [[ ! -e $summary && ! -e $meta ]] || fail "$option created artifacts"
+  printf 'saved summary' > "$summary"
+  printf 'saved meta' > "$meta"
+  expect_rc 0 "$launcher" --summary-file "$summary" --meta-file "$meta" "$option"
+  [[ $(cat "$summary") == 'saved summary' && $(cat "$meta") == 'saved meta' ]] || fail "$option changed artifacts"
+  rm "$summary" "$meta"
+done
+rc=0
+"$launcher" --cwd > "$tmp/stdout" 2> "$tmp/log" || rc=$?
+[[ $rc == 2 ]] || fail "unknown option returned $rc"
+grep -Fq 'Unknown option: --cwd' "$tmp/log" || fail 'missing unknown option error'
+grep -Fq -- '--work-dir' "$tmp/log" || fail 'missing usage on stderr'
+echo 'ok - help and unknown option usage'
 
 new_repo "$repo"
 run=("$launcher" --spec-file "$spec" --summary-file "$summary" --work-dir "$repo")
+plain_run=("$launcher" --spec-file "$plain_spec" --summary-file "$summary" --work-dir "$repo")
+check_passthrough "${run[@]}"
+check_append "${plain_run[@]}"
+echo 'ok - Bash stdin contract, byte-for-byte pass-through and cleanup'
 ACTION=dirty expect_rc 0 "${run[@]}"
 receipt 'r["status"] == "completed" and r["summary_status"] == "DONE" and r["git_state_changed"] is True and r["codex_pid"] > 0 and r["git_head_before"] == r["git_head_after"] and len(r["git_head_after"]) >= 40'
 echo 'ok - in-place run, empty images and JSON receipt'
@@ -166,7 +213,8 @@ expect_rc 2 "${run[@]}" --meta-file "$repo/tracked"
 ln -s "$repo" alias
 expect_rc 2 "${run[@]}" --summary-file "$tmp/alias/tracked"
 expect_rc 2 "${run[@]}" --summary-file "$tmp/nonexistent/../spec"
-[[ $(cat "$spec") == 'spec with UTF-8: π' && $(cat "$summary") == "$saved" && $(tail -1 "$repo/tracked") == edit ]] || fail 'path guard clobbered a file'
+cmp "$EXPECTED_SPEC" "$spec" || fail 'path guard clobbered the spec'
+[[ $(cat "$summary") == "$saved" && $(tail -1 "$repo/tracked") == edit ]] || fail 'path guard clobbered a file'
 echo 'ok - output collisions and tracked files preserved'
 
 touch 'relative image'
@@ -301,9 +349,10 @@ expect_rc 0 "${run[@]}" "${worktree[@]}"
 echo 'ok - active writer exclusion, read-only coexistence and stale lock recovery'
 
 export READY="$tmp/signal-ready" MARKER="$tmp/late-write"
-ACTION=signal "${run[@]}" "${worktree[@]}" > "$tmp/signal.log" 2>&1 &
+TMPDIR="$tmp/tdir/" STDIN_FILE="$tmp/stdin" ACTION=signal "${plain_run[@]}" "${worktree[@]}" > "$tmp/signal.log" 2>&1 &
 worker=$!
 wait_ready "$READY"
+active_spec=$(compgen -G "$tmp/tdir/codex-worker-spec.*" || true)
 read -r parent child < "$READY"
 start=$SECONDS
 kill -TERM "$worker"
@@ -322,10 +371,13 @@ wait "$worker" || rc=$?
 kill "$watchdog" 2>/dev/null || true
 wait "$watchdog" 2>/dev/null || true
 [[ $rc == 143 && $((SECONDS - start)) -le 9 ]] || fail "unbounded or incorrect TERM exit ($rc)"
+[[ -n $active_spec ]] || fail 'missing stdin temp file during run'
+if compgen -G "$tmp/tdir/codex-worker-spec.*" >/dev/null; then fail 'interrupted run leaked stdin temp file'; fi
 receipt "r['status'] == 'interrupted' and r['exit_code'] == 143 and r['codex_pid'] == $parent"
 for pid in "$parent" "$child"; do
+  kill -0 "$pid" 2>/dev/null || continue
   state=$(ps -o stat= -p "$pid" || true)
-  [[ -z $state || $state == *Z* ]] || fail "process $pid survived shutdown"
+  [[ $state == *Z* ]] || ! kill -0 "$pid" 2>/dev/null || fail "process $pid survived shutdown"
 done
 [[ ! -e $MARKER && ! -e $lock ]] || fail 'interrupted process wrote a late marker or leaked a lock'
 echo 'ok - bounded process-group termination and interrupted receipt'
@@ -347,8 +399,21 @@ receipt 'r["status"] == "completed" and r["summary_status"] == "DONE"'
 echo 'ok - fallback to ~/.local/bin/codex when absent from PATH'
 
 if command -v pwsh >/dev/null 2>&1 && [[ $(uname -s) != *NT* ]]; then
-  psbase=(pwsh -NoProfile -File "${launcher%.sh}.ps1" -SpecFile "$spec" -WorkDir "$repo")
+  pslauncher=("$(command -v pwsh)" -NoProfile -File "${launcher%.sh}.ps1" -WorkDir "$repo")
+  psbase=("${pslauncher[@]}" -SpecFile "$spec")
   psrun=("${psbase[@]}" -SummaryFile "$summary")
+  check_passthrough "${psrun[@]}"
+  check_append "${pslauncher[@]}" -SpecFile "$plain_spec" -SummaryFile "$summary"
+  standalone="$fallback_home/.codex/packages/standalone/current/bin"
+  mkdir -p "$standalone"
+  cp "$tmp/bin/codex" "$standalone/codex"
+  HOME="$fallback_home" PATH="$clean_path" expect_rc 0 "${psrun[@]}"
+  grep -Fq "Starting $fallback_home/.local/bin/codex " "$tmp/log" || fail 'PowerShell did not prefer ~/.local/bin/codex'
+  mv "$fallback_home/.local/bin/codex" "$fallback_home/.local/bin/backup"
+  mkdir "$fallback_home/.local/bin/codex"
+  HOME="$fallback_home" PATH="$clean_path" expect_rc 0 "${psrun[@]}"
+  grep -Fq "Starting $standalone/codex " "$tmp/log" || fail 'PowerShell did not skip directory for standalone codex'
+  echo 'ok - PowerShell stdin contract, byte-for-byte pass-through and executable fallbacks'
   check_skip "${psrun[@]}" -SkipGitCheck
   check_resume "${psrun[@]}" -ResumeLast -Model "$model" -ReasoningEffort high
   ln -s "$tmp/missing" "$tmp/dangling"

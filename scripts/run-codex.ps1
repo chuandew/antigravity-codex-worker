@@ -338,11 +338,14 @@ try {
     $cmd = Get-Command codex -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     $codexExe = $cmd.Source
     if (-not $codexExe) {
-        $candidates = @(
+        $candidates = if ($windows) {
             if ($env:LOCALAPPDATA) { [IO.Path]::Combine($env:LOCALAPPDATA, 'Programs\OpenAI\Codex\bin\codex.exe') }
             [IO.Path]::Combine([string[]]@($HOME, '.codex', 'packages', 'standalone', 'current', 'bin', 'codex.exe'))
             if ($env:APPDATA) { [IO.Path]::Combine($env:APPDATA, 'npm', 'codex.cmd') }
-        )
+        } else {
+            [IO.Path]::Combine([string[]]@($HOME, '.local', 'bin', 'codex'))
+            [IO.Path]::Combine([string[]]@($HOME, '.codex', 'packages', 'standalone', 'current', 'bin', 'codex'))
+        }
         $codexExe = $candidates | Where-Object { [IO.File]::Exists($_) } | Select-Object -First 1
     }
     if (-not $codexExe) { $exitCode = 127; throw 'Could not locate codex executable' }
@@ -446,12 +449,17 @@ try {
         $info.EnvironmentVariables['CW_SHIM'] = '"' + $codexExe + '"'
         $info.Arguments = '/d /v:on /s /c "!CW_SHIM! ' + ($refs -join ' ') + '"'
     }
+    $stdinContent = $specContent
+    if ($stdinContent -notmatch '(?i)STATUS:\s*DONE') {
+        $stdinContent += "`n`n---`n[Codex Worker Output Contract]`nBegin your final response with a single status line: strictly ``STATUS: DONE`` or ``STATUS: BLOCKED``.`n"
+        Write-Host "[CODEX-WORKER] Note    : appended STATUS: DONE | BLOCKED contract to stdin (spec unchanged)"
+    }
+    $bytes = $utf8NoBom.GetBytes($stdinContent)
     Write-Host "[CODEX-WORKER] Starting $codexExe in $ExecWorkDir ($Sandbox)"
     $proc = [Diagnostics.Process]::Start($info)
     $codexPid = $proc.Id
     $codexStarted = $true
     $exitCode = 130
-    $bytes = $utf8NoBom.GetBytes($specContent)
     $inputStream = $proc.StandardInput.BaseStream
     $write = $inputStream.WriteAsync($bytes, 0, $bytes.Length)
     while (-not $write.IsCompleted) { Start-Sleep -Milliseconds 50 }
