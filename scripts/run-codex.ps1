@@ -8,6 +8,8 @@ param(
 
     [string]$MetaFile = "",
 
+    # -Workdir already matches -WorkDir case-insensitively.
+    [Alias('Cwd', 'Cd')]
     [string]$WorkDir = (Get-Location).Path,
 
     [string]$WorktreeDir = "",
@@ -24,6 +26,7 @@ param(
 
     [switch]$ResumeLast,
 
+    [Alias('SkipGitRepoCheck')]
     [switch]$SkipGitCheck,
 
     [string[]]$Image = @()

@@ -32,9 +32,11 @@ Antigravity (Gemini / Opus)           Workspace (.codex-tasks/)           OpenAI
 ```
 
 ### Key Features
-- **Zero Middleware**: Pure `SKILL.md` + native PowerShell / Bash wrappers over official `codex exec`.
-- **Per-Task Model & Thinking Effort Control**: Dynamically override `--model` (`-Model`) and `model_reasoning_effort` (`-ReasoningEffort`: `minimal` | `low` | `medium` | `high` | `xhigh` | `max` | `ultra`) per task without mutating `~/.codex/config.toml`.
-- **1 / 2 / 3 / 5 Parallel Worktree Scaling & Option (A) Fan-In**: Stay in-place (`1` worker) for coupled tasks or heavy compiled repos, or fan out `2 / 3 / 5` disjoint slices across all-isolated Git worktrees (with repo-level setup locking, per-worktree write locks, strict ownership validation, and rollback of newly created branches on setup failure). Approved slices integrate via patch onto the clean target tree (leaving it uncommitted for your final `git commit`), followed by one full-repo verification pass and automatic worktree + ephemeral branch cleanup.
+- **Native launchers** — Bash and PowerShell run `codex exec` directly. On macOS and Linux, both search `PATH`, then `~/.local/bin`, then the standalone Codex installation.
+- **Implementation defaults** — The skill passes `--reasoning-effort high` (`-ReasoningEffort high`) explicitly, overriding even an `xhigh` configuration for that run. Request `low`, `medium`, or `xhigh` to adjust effort, or use `--model` to select a model. Direct launcher calls inherit your configuration when flags are omitted.
+- **Summary contract** — If the spec omits `STATUS: DONE`, both launchers append the `STATUS: DONE | BLOCKED` instructions to stdin and leave the spec file unchanged.
+- **Parallel worktrees** — Run one worker in place or give each of 2, 3, or 5 workers a separate worktree. For isolated runs, pass `--work-dir <source-repo> --worktree-dir <wt> --worktree-branch <br>` so the launcher handles locking, ownership checks, rollback, and receipts.
+- **Fan-In** — Before staging or applying patches, run `git status --porcelain -uall` in every approved worktree and verify **zero overlap** across changed paths, including untracked files. Resolve overlaps and recheck before proceeding. Apply patches to the clean target, leave changes uncommitted, and run the full suite before cleanup.
 - **Early-Stop `STATUS: BLOCKED` Protocol**: Workers stop immediately and escalate contradictions, missing architectural decisions, or any out-of-scope file requirement instead of guessing; clarifications resume the same session with distinct summary receipts without consuming code-rework rounds.
 - **Structured Run Receipts & Watertight Fingerprints**: Every run past CLI validation (including setup failures, completion, errors, and bounded process-group interrupts) atomically writes `<task-id>-meta.json` with status, exit code, launcher & real Codex PIDs, duration, summary status, `git_head_before/after`, and a full working-tree fingerprint covering tracked diffs, staged diffs, `HEAD`, and untracked file contents/modes.
 - **Clean Git Hygiene**: Safely registers `.codex-tasks/` in local Git `info/exclude` under a repo lock (skipping `--skip-git-check` and tolerating CRLF) so task artifacts never pollute `git status` or tracked `.gitignore`.
@@ -64,24 +66,34 @@ git clone https://github.com/chuandew/antigravity-codex-worker.git .agents/skill
 ```
 
 ### Usage Examples
-Start a new conversation in Antigravity and prompt naturally:
+Run `bash scripts/run-codex.sh -h` or use `--help` to list the canonical flags.
+
+| Option | Bash aliases | PowerShell spellings |
+| --- | --- | --- |
+| `--work-dir` | `--cwd`, `--workdir`, `--cd` | `-WorkDir`, `-Cwd`, `-Cd` |
+| `--skip-git-check` (in-place only) | `--skip-git-repo-check` | `-SkipGitCheck`, `-SkipGitRepoCheck` |
+
+Try these prompts in Antigravity.
 - *"Use `codex-worker`: design the pagination refactor for `src/api/users.ts`, confirm the plan with me, delegate coding to Codex, and review the diff + unit tests."*
 - *"Use `codex-worker` to fix this bug; dispatch to Codex with `low` reasoning effort since the fix is straightforward."*
-- *"Design the concurrency scheduler and dispatch to Codex with `xhigh` reasoning effort."*
+- *"Implement the client and server in separate worktrees at the default `high` effort. Check for overlapping files before applying either patch."*
 
 ---
 
 ## 中文说明
 
 ### 核心设计思路
-利用 Antigravity 原生 Skill 机制，将 **顶层架构设计/验收（Gemini / Claude Opus）** 与 **底层代码施工（OpenAI Codex CLI）** 解耦：
+通过 Antigravity 原生 Skill，Gemini 或 Claude Opus 负责架构设计与验收，OpenAI Codex CLI 负责实现。
 
-1. **文件契约交接（防转义与乱码）**：主模型将架构设计、允许修改的文件边界、禁止事项（严禁自动 `git commit`）写入 `.codex-tasks/<id>-spec.md`，脚本通过 UTF-8 无 BOM 标准输入流喂给 `codex exec`，彻底规避 Windows/Shell 长文本参数截断与中文乱码问题。
+在 macOS 和 Linux 上，Bash 和 PowerShell 脚本依次从 `PATH`、`~/.local/bin` 和 Codex 独立安装目录查找可执行文件。
+
+1. **任务契约** — 主模型将设计、文件范围和禁止事项写入 `.codex-tasks/<id>-spec.md`。两个脚本都用 UTF-8 标准输入传递任务。若任务单缺少 `STATUS: DONE`，脚本会自动向 stdin 追加 `STATUS: DONE | BLOCKED` 输出约定，保留原文件不变。
 2. **双层安全边界**：Codex 自身运行在 `--sandbox workspace-write`（或只读调研 `read-only`）沙盒中；任务单自动写入本地 `.git/info/exclude`，不污染 `git status`，也不改动项目原本的 `.gitignore`。
 3. **客观验收关卡（Review Gate）**：主模型绝不轻信 Codex 的口头总结，先读原子落盘的结构化运行回执（`<task-id>-meta.json`，通过参数校验后的每次运行均落盘，含退出状态、真实 `codex_pid`、`git_head_before/after`、摘要状态及覆盖暂存/未暂存/未跟踪文件内容的 `git_state_changed` 指纹；异常退出禁止盲目重跑），再亲自检查 `git diff HEAD`、未跟踪文件并运行测试；若不达标，自动通过 `-ResumeLast` 续接同一会话打回返工（最多 2 轮）。
 4. **早停反问协议（`STATUS: BLOCKED`）**：Codex 发现 Spec 假设与真实代码矛盾、缺关键语义决策或需改范围外文件（即使为了编译）时立刻停手上报，不盲猜硬写；架构师裁决后用 `-ResumeLast` + 独立澄清 summary 路径续跑（独立计次，最多 2 轮澄清，不占用代码返工额度）。
-5. **1 / 2 / 3 / 5 并行 Worktree 拆分与方案 (A) Fan-In 闭环**：单模块强耦合或重型编译仓（如 C++/Rust）走 `1` 路原地复用缓存；跨模块任务按无交集文件集合主动拆 `2 / 3 / 5` 路全员独立 worktree 并行（脚本内置仓库级 setup 锁、单树写互斥锁、worktree 归属校验与失败分支回滚）。所有切片独立审过后以 patch 方式集成回干净目标工作区（保持未提交供你最终 `git commit`），跑一次全仓验收后再自动清理全部临时 worktree 与临时分支。
-6. **按需指定模型与思考强度**：每次派发可单独指定 `-Model` 与 `-ReasoningEffort`（`minimal` / `low` / `medium` / `high` / `xhigh` / `max` / `ultra`），不影响 `~/.codex/config.toml` 默认配置。
+5. **并行隔离** — 单路任务可原地执行。拆成 2、3 或 5 路时，每路都用 `--work-dir <source-repo> --worktree-dir <wt> --worktree-branch <br>` 交给脚本管理独立 worktree，确保加锁、归属校验、失败回滚和回执记录完整。
+6. **Fan-In 合并** — 暂存或应用补丁前，必须在每个通过验收的 worktree 中执行 `git status --porcelain -uall`，确认各路改动路径（含未跟踪文件）**零重叠**。如有交集，先协调修改并复查。将补丁依次应用到干净的目标工作区，保留未提交状态，全仓验证通过后再清理临时分支和 worktree。
+7. **模型与推理强度** — 实现代码时，Skill 默认显式传入 `--reasoning-effort high`（PowerShell 用 `-ReasoningEffort high`），覆盖配置中更高的 `xhigh`，仅本次生效。可按需改用 `low`、`medium` 或 `xhigh`，也可用 `--model` 指定模型。直接调用脚本时，省略的参数沿用本地配置。
 
 ### 快速安装（全局生效）
 ```powershell
@@ -95,10 +107,17 @@ chmod +x ~/.gemini/config/skills/codex-worker/scripts/run-codex.sh
 ```
 
 ### 日常对话示例
-新开一个 Antigravity 对话即可触发：
+运行 `bash scripts/run-codex.sh -h` 或使用 `--help` 查看标准参数。
+
+| 标准参数 | Bash 别名 | PowerShell 写法 |
+| --- | --- | --- |
+| `--work-dir` | `--cwd`、`--workdir`、`--cd` | `-WorkDir`、`-Cwd`、`-Cd` |
+| `--skip-git-check`（仅限原地运行） | `--skip-git-repo-check` | `-SkipGitCheck`、`-SkipGitRepoCheck` |
+
+在 Antigravity 中可以这样说。
 - *“用 `codex-worker` 模式：先帮我设计鉴权中间件的方案，确认后交给 Codex 实现，改完你来审 `git diff` 并跑测试验收。”*
 - *“这个小改动方案写细一点，让 Codex 用 `low` 思考强度去改就行，省点额度。”*
-- *“这块并发逻辑比较复杂，派发给 Codex 时把思考强度开到 `xhigh`。”*
+- *“客户端和服务端分两个 worktree 并行实现，沿用默认的 `high` 推理强度。合并补丁前先确认两边改动的文件没有重叠。”*
 
 ---
 

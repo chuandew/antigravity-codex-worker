@@ -43,7 +43,8 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --spec-file|--summary-file|--meta-file|--work-dir|--worktree-dir|--worktree-branch|--base-ref|--sandbox|--model|--reasoning-effort|--image)
+    --spec-file|--summary-file|--meta-file|--work-dir|--cwd|--workdir|--cd|\
+    --worktree-dir|--worktree-branch|--base-ref|--sandbox|--model|--reasoning-effort|--image)
       [[ $# -ge 2 ]] || die "Missing value for $1" ;;
   esac
   case "$1" in
@@ -51,7 +52,8 @@ while [[ $# -gt 0 ]]; do
     --spec-file)        SPEC_FILE="$2"; shift 2 ;;
     --summary-file)     SUMMARY_FILE="$2"; shift 2 ;;
     --meta-file)        META_FILE="$2"; shift 2 ;;
-    --work-dir)         WORK_DIR="$2"; shift 2 ;;
+    --work-dir|--cwd|--workdir|--cd)
+                        WORK_DIR="$2"; shift 2 ;;
     --worktree-dir)     WORKTREE_DIR="$2"; shift 2 ;;
     --worktree-branch)  BRANCH_EXPLICIT=1; WORKTREE_BRANCH="$2"; shift 2 ;;
     --base-ref)         BASE_REF_EXPLICIT=1; BASE_REF="$2"; shift 2 ;;
@@ -59,7 +61,8 @@ while [[ $# -gt 0 ]]; do
     --model)            MODEL="$2"; shift 2 ;;
     --reasoning-effort) REASONING_EFFORT="$2"; shift 2 ;;
     --resume-last)      RESUME_LAST=1; shift ;;
-    --skip-git-check)   SKIP_GIT_CHECK=1; shift ;;
+    --skip-git-check|--skip-git-repo-check)
+                        SKIP_GIT_CHECK=1; shift ;;
     --image)            IMAGES+=("$2"); shift 2 ;;
     *)
       echo "[CODEX-WORKER] Unknown option: $1" >&2

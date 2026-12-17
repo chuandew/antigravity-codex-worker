@@ -131,9 +131,21 @@ assert args[args.index(b'-c') + 1] == b'model_reasoning_effort="high"'
 PY
 }
 check_skip() {
-  GIT_CALL_LOG="$tmp/git-calls" expect_rc 0 "$@"
+  local expected_dir=$1
+  shift
+  ARGV_FILE="$tmp/argv" GIT_CALL_LOG="$tmp/git-calls" expect_rc 0 "$@"
   [[ ! -e $tmp/git-calls ]] || fail 'skip mode invoked Git'
-  receipt 'r["git_head_before"] == r["git_head_after"] == "" and r["git_dirty_before"] is r["git_dirty_after"] is r["git_state_changed"] is None'
+  python3 - "$tmp/argv" "$meta" "$expected_dir" <<'PY'
+import json, os, sys
+from pathlib import Path
+args = Path(sys.argv[1]).read_bytes().split(b'\0')[:-1]
+assert args.count(b'--skip-git-repo-check') == 1, args
+assert args[args.index(b'--cd') + 1] == os.fsencode(sys.argv[3]), args
+r = json.loads(Path(sys.argv[2]).read_text(encoding='utf-8'))
+assert r['work_dir'] == r['source_work_dir'] == sys.argv[3] and not r['worktree_mode'], r
+assert r['git_head_before'] == r['git_head_after'] == '', r
+assert r['git_dirty_before'] is r['git_dirty_after'] is r['git_state_changed'] is None, r
+PY
 }
 check_passthrough() {
   STDIN_FILE="$tmp/stdin" expect_rc 0 "$@"
@@ -162,14 +174,21 @@ for option in -h --help; do
   rm "$summary" "$meta"
 done
 rc=0
-"$launcher" --cwd > "$tmp/stdout" 2> "$tmp/log" || rc=$?
+"$launcher" --bogus-option > "$tmp/stdout" 2> "$tmp/log" || rc=$?
 [[ $rc == 2 ]] || fail "unknown option returned $rc"
-grep -Fq 'Unknown option: --cwd' "$tmp/log" || fail 'missing unknown option error'
-grep -Fq -- '--work-dir' "$tmp/log" || fail 'missing usage on stderr'
+grep -Fxq '[CODEX-WORKER] Unknown option: --bogus-option' "$tmp/log" || fail 'missing unknown option error'
+grep -Fq 'Usage: run-codex.sh' "$tmp/log" || fail 'missing usage on stderr'
 echo 'ok - help and unknown option usage'
 
 new_repo "$repo"
-run=("$launcher" --spec-file "$spec" --summary-file "$summary" --work-dir "$repo")
+base=("$launcher" --spec-file "$spec" --summary-file "$summary")
+for option in --cwd --workdir --cd; do
+  check_skip "$repo" "${base[@]}" "$option" "source repo" --skip-git-check
+  expect_rc 2 "${base[@]}" "$option"
+  grep -Fxq "[CODEX-WORKER] Missing value for $option" "$tmp/log" || fail "missing value check for $option"
+done
+echo 'ok - Bash work directory aliases and missing values'
+run=("${base[@]}" --work-dir "$repo")
 plain_run=("$launcher" --spec-file "$plain_spec" --summary-file "$summary" --work-dir "$repo")
 check_passthrough "${run[@]}"
 check_append "${plain_run[@]}"
@@ -189,7 +208,10 @@ expect_rc 2 "${run[@]}" "${worktree[@]}" --sandbox illegal
 expect_rc 2 "${run[@]}" "${worktree[@]}" --reasoning-effort wrong
 expect_rc 2 "${run[@]}" "${worktree[@]}" --spec-file "$tmp"
 expect_rc 2 "${run[@]}" "${worktree[@]}" --work-dir "$tmp/absent"
-expect_rc 2 "${run[@]}" "${worktree[@]}" --skip-git-check
+for option in --skip-git-check --skip-git-repo-check; do
+  expect_rc 2 "${run[@]}" "${worktree[@]}" "$option"
+  grep -Fq -- '--worktree-dir conflicts with --skip-git-check' "$tmp/log" || fail "missing conflict for $option"
+done
 expect_rc 2 "${run[@]}" --worktree-branch worker
 expect_rc 2 "${run[@]}" --base-ref HEAD
 saved_meta=$(cat "$meta")
@@ -317,9 +339,11 @@ expect_rc 0 "${run[@]}" --work-dir "$parallel"
 [[ $(wc -l < "$ex") -eq 1 ]] || fail 'duplicate CRLF exclusion'
 mkdir "$parallel/subdir"
 printf 'keep me\n' > "$ex"
-check_skip "${run[@]}" --work-dir "$parallel/subdir" --skip-git-check
-[[ $(cat "$ex") == 'keep me' ]] || fail 'skip-git-check mutated parent exclude'
-echo 'ok - 1/2/3/5 parallel workers, CRLF and skip-git-check'
+for option in --skip-git-check --skip-git-repo-check; do
+  check_skip "$parallel/subdir" "${base[@]}" --work-dir "$parallel/subdir" "$option"
+  [[ $(cat "$ex") == 'keep me' ]] || fail "$option mutated parent exclude"
+done
+echo 'ok - 1/2/3/5 parallel workers, CRLF and both Git skip flags'
 
 export READY="$tmp/ready" RELEASE="$tmp/released"
 ACTION=hold "${run[@]}" "${worktree[@]}" > "$tmp/holder.log" 2>&1 &
@@ -398,8 +422,23 @@ receipt 'r["status"] == "completed" and r["summary_status"] == "DONE"'
 [[ $(cat "$tmp/log") == *"Binary  : $fallback_home/.local/bin/codex"* ]] || fail 'did not fall back to ~/.local/bin/codex'
 echo 'ok - fallback to ~/.local/bin/codex when absent from PATH'
 
+python3 - "${launcher%.sh}.ps1" <<'PY'
+import re, sys
+from pathlib import Path
+params = Path(sys.argv[1]).read_text(encoding='utf-8').split('\n)', 1)[0]
+# Workdir is the case-insensitive parameter name, so declaring it again would conflict.
+assert re.search(r"(?m)^\s*\[Alias\('Cwd', 'Cd'\)\]\s+\[string\]\$WorkDir\b", params)
+assert re.search(r"(?m)^\s*\[Alias\('SkipGitRepoCheck'\)\]\s+\[switch\]\$SkipGitCheck\b", params)
+PY
+echo 'ok - PowerShell alias declarations on WorkDir and SkipGitCheck'
+
 if command -v pwsh >/dev/null 2>&1 && [[ $(uname -s) != *NT* ]]; then
-  pslauncher=("$(command -v pwsh)" -NoProfile -File "${launcher%.sh}.ps1" -WorkDir "$repo")
+  pscommand=("$(command -v pwsh)" -NoProfile -File "${launcher%.sh}.ps1")
+  for option in -Cwd -Workdir -Cd; do
+    check_skip "$repo" "${pscommand[@]}" -SpecFile "$spec" -SummaryFile "$summary" "$option" "$repo" -SkipGitRepoCheck
+  done
+  echo 'ok - PowerShell work directory and Git skip aliases'
+  pslauncher=("${pscommand[@]}" -WorkDir "$repo")
   psbase=("${pslauncher[@]}" -SpecFile "$spec")
   psrun=("${psbase[@]}" -SummaryFile "$summary")
   check_passthrough "${psrun[@]}"
@@ -414,7 +453,9 @@ if command -v pwsh >/dev/null 2>&1 && [[ $(uname -s) != *NT* ]]; then
   HOME="$fallback_home" PATH="$clean_path" expect_rc 0 "${psrun[@]}"
   grep -Fq "Starting $standalone/codex " "$tmp/log" || fail 'PowerShell did not skip directory for standalone codex'
   echo 'ok - PowerShell stdin contract, byte-for-byte pass-through and executable fallbacks'
-  check_skip "${psrun[@]}" -SkipGitCheck
+  check_skip "$repo" "${psrun[@]}" -SkipGitCheck
+  expect_rc 2 "${psrun[@]}" -SkipGitRepoCheck -WorktreeDir "$wt"
+  grep -Fq -- '-WorktreeDir conflicts with -SkipGitCheck' "$tmp/log" || fail 'missing PowerShell skip conflict'
   check_resume "${psrun[@]}" -ResumeLast -Model "$model" -ReasoningEffort high
   ln -s "$tmp/missing" "$tmp/dangling"
   expect_rc 2 "${psrun[@]}" -WorktreeDir "$tmp/dangling" -WorktreeBranch dangling
