@@ -564,6 +564,7 @@ ARGS=("exec" "--cd" "$EXEC_WORK_DIR" "--sandbox" "$SANDBOX" "--color" "never")
 if [[ "$RESUME_LAST" -eq 1 ]]; then
   ARGS+=("resume" "--last")
 fi
+ARGS+=("-c" 'approval_policy="never"')
 if [[ "$SKIP_GIT_CHECK" -eq 1 ]]; then
   ARGS+=("--skip-git-repo-check")
 fi

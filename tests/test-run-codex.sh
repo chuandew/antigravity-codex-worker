@@ -48,16 +48,24 @@ cat > "$tmp/bin/codex" <<'MOCK'
 #!/usr/bin/env bash
 set -euo pipefail
 if [[ -n ${ARGV_FILE:-} ]]; then printf '%s\0' "$@" > "$ARGV_FILE"; fi
-if [[ ${ACTION:-} == broken-pipe ]]; then exec 0<&-; sleep 0.2; exit 42; fi
+approval_seen=0
 image=""
 while (( $# )); do
   case "$1" in
+    -c)
+      if [[ $2 == 'approval_policy="never"' ]]; then approval_seen=1; fi
+      shift ;;
     --cd) [[ "$PWD" == "$2" ]]; shift ;;
     --output-last-message) output=$2; shift ;;
     --image) image=$2; shift ;;
   esac
   shift
 done
+if [[ $approval_seen != 1 ]]; then
+  echo 'Missing -c approval_policy="never"' >&2
+  exit 1
+fi
+if [[ ${ACTION:-} == broken-pipe ]]; then exec 0<&-; sleep 0.2; exit 42; fi
 [[ $image == "${EXPECT_IMAGE:-}" ]]
 if [[ -n ${STDIN_FILE:-} ]]; then cat > "$STDIN_FILE"; else cmp - "$EXPECTED_SPEC"; fi
 case ${ACTION:-noop} in
@@ -125,9 +133,12 @@ args = Path(sys.argv[1]).read_bytes().split(b'\0')[:-1]
 with open(sys.argv[2], encoding='utf-8') as f:
     r = json.load(f)
 assert r['resume_last'] is True and r['model'] == sys.argv[3] and r['reasoning_effort'] == 'high'
-assert args[args.index(b'resume') + 1] == b'--last'
+resume = args.index(b'resume')
+assert args[resume + 1] == b'--last', args
 assert args[args.index(b'--model') + 1] == os.fsencode(sys.argv[3])
-assert args[args.index(b'-c') + 1] == b'model_reasoning_effort="high"'
+config_indices = [i for i, arg in enumerate(args) if arg == b'-c']
+assert config_indices[0] == resume + 2, args
+assert [args[i + 1] for i in config_indices] == [b'approval_policy="never"', b'model_reasoning_effort="high"'], args
 PY
 }
 check_skip() {
@@ -139,6 +150,9 @@ check_skip() {
 import json, os, sys
 from pathlib import Path
 args = Path(sys.argv[1]).read_bytes().split(b'\0')[:-1]
+assert b'resume' not in args and args.count(b'-c') == 1, args
+color = args.index(b'--color')
+assert args[color + 1:color + 4] == [b'never', b'-c', b'approval_policy="never"'], args
 assert args.count(b'--skip-git-repo-check') == 1, args
 assert args[args.index(b'--cd') + 1] == os.fsencode(sys.argv[3]), args
 r = json.loads(Path(sys.argv[2]).read_text(encoding='utf-8'))
@@ -197,6 +211,7 @@ ACTION=dirty expect_rc 0 "${run[@]}"
 receipt 'r["status"] == "completed" and r["summary_status"] == "DONE" and r["git_state_changed"] is True and r["codex_pid"] > 0 and r["git_head_before"] == r["git_head_after"] and len(r["git_head_after"]) >= 40'
 echo 'ok - in-place run, empty images and JSON receipt'
 check_resume "${run[@]}" --resume-last --model "$model" --reasoning-effort high
+echo 'ok - non-interactive approval policy on fresh and resumed runs with optional reasoning effort'
 
 wt="$tmp/nested/linked worktree"
 worktree=(--worktree-dir "$wt" --worktree-branch worker)
@@ -425,12 +440,16 @@ echo 'ok - fallback to ~/.local/bin/codex when absent from PATH'
 python3 - "${launcher%.sh}.ps1" <<'PY'
 import re, sys
 from pathlib import Path
-params = Path(sys.argv[1]).read_text(encoding='utf-8').split('\n)', 1)[0]
+script = Path(sys.argv[1]).read_text(encoding='utf-8')
+params = script.split('\n)', 1)[0]
 # Workdir is the case-insensitive parameter name, so declaring it again would conflict.
 assert re.search(r"(?m)^\s*\[Alias\('Cwd', 'Cd'\)\]\s+\[string\]\$WorkDir\b", params)
 assert re.search(r"(?m)^\s*\[Alias\('SkipGitRepoCheck'\)\]\s+\[switch\]\$SkipGitCheck\b", params)
+lines = [line.strip() for line in script.splitlines()]
+resume = lines.index("if ($ResumeLast) { $codexArgs += @('resume', '--last') }")
+assert lines[resume + 1] == """$codexArgs += @('-c', 'approval_policy="never"')"""
 PY
-echo 'ok - PowerShell alias declarations on WorkDir and SkipGitCheck'
+echo 'ok - PowerShell aliases and unconditional approval policy after ResumeLast handling'
 
 if command -v pwsh >/dev/null 2>&1 && [[ $(uname -s) != *NT* ]]; then
   pscommand=("$(command -v pwsh)" -NoProfile -File "${launcher%.sh}.ps1")

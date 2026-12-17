@@ -20,7 +20,7 @@
   - Do NOT modify files outside the allowed scope above under any circumstances (even if needed for compilation — stop immediately and report `STATUS: BLOCKED` instead).
   - Keep the fix minimal, targeted, and surgical — do NOT bundle unrelated refactoring or formatting sweeps.
   - Add or update a regression test covering this exact bug.
-  - Do NOT run `git commit`, `git push`, `git reset --hard`, `git checkout --`, or create/remove Git worktrees or branches. Leave all edits unstaged in the working tree for architectural review.
+  - In the target repository or current worktree, do NOT run `git commit`, `git push`, `git reset --hard`, `git checkout --`, or create/remove Git worktrees or branches. Leave all edits unstaged for review. You may run test suites that create isolated, temporary Git fixtures under `/tmp` or the system temp directory.
   - Do NOT touch `.codex-tasks/`.
   - **Early-Stop on Blockers (`STATUS: BLOCKED`)**:
     - Do NOT guess or apply a speculative workaround. Stop immediately and report `STATUS: BLOCKED` if: (a) reproduction fails or the true root cause contradicts the spec's scope/assumptions, (b) fixing the bug requires an unresolved API/behavioral trade-off, or (c) the fix requires touching files outside the allowed scope above.

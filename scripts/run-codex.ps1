@@ -423,6 +423,7 @@ try {
 
     $codexArgs = @('exec', '--cd', $ExecWorkDir, '--sandbox', $Sandbox, '--color', 'never')
     if ($ResumeLast) { $codexArgs += @('resume', '--last') }
+    $codexArgs += @('-c', 'approval_policy="never"')
     if ($SkipGitCheck) { $codexArgs += '--skip-git-repo-check' }
     if ($Model) { $codexArgs += @('--model', $Model) }
     if ($ReasoningEffort) { $codexArgs += @('-c', "model_reasoning_effort=`"$ReasoningEffort`"") }

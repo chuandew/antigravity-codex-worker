@@ -52,7 +52,7 @@ When this skill is active, operate strictly in an **Architect + Worker + Reviewe
    - Bug investigation & fix: [bugfix-task.md](./resources/bugfix-task.md)
    - Read-only exploration / second opinion: [research-task.md](./resources/research-task.md)
 2. Write the filled specification to `<workspace>/.codex-tasks/<task-id>-spec.md` (e.g., `.codex-tasks/001-auth-middleware-spec.md`).
-3. Always keep the rule in the spec forbidding Codex from running `git commit`, `git push`, `git reset --hard`, `git checkout --`, or creating/removing Git worktrees or branches so every modification remains visible in the working tree for your inspection.
+3. In every spec, forbid Codex from running `git commit`, `git push`, `git reset --hard`, `git checkout --`, or creating/removing Git worktrees or branches in the target repository or current worktree. Explicitly allow running test suites that create isolated, temporary Git fixtures under `/tmp` or the system temp directory.
 4. Keep the template's `STATUS: DONE` / `STATUS: BLOCKED` summary block in the spec (if `STATUS: DONE` is missing, both launchers append a minimal contract to stdin without changing the spec file).
 
 ### Stage 3: SPAWN (Dispatch to Local Codex CLI)
