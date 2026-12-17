@@ -233,16 +233,16 @@ git_state_fingerprint() {
 }
 
 detect_summary_status() {
-  # Backticks in this character class are Markdown delimiters.
+  # Use alternation for UTF-8 markers on Bash 3.2. Backticks are Markdown delimiters.
   # shellcheck disable=SC2016
-  local line token n=0 regex='^[[:space:]#*_`]*STATUS[*_`]*:[[:space:]*_`]*(DONE|BLOCKED)($|[^[:alnum:]])'
+  local line token n=0 regex='^([[:space:]]*(-|•|✓|✔)[[:space:]]+)?[[:space:]#*_`]*STATUS[*_`]*:[[:space:]*_`]*(DONE|BLOCKED)($|[^[:alnum:]])'
   [[ -s "$1" ]] || { printf NONE; return; }
   shopt -s nocasematch
   while (( n < 15 )) && { IFS= read -r line || [[ -n $line ]]; }; do
     n=$((n + 1))
     line=${line//$'\r'/}
     if [[ $line =~ $regex ]]; then
-      token=${BASH_REMATCH[1]}
+      token=${BASH_REMATCH[3]}
       printf '%s' "$token" | tr '[:lower:]' '[:upper:]'
       return
     fi
@@ -602,7 +602,7 @@ if ! grep -Eiq 'STATUS:[[:space:]]*DONE' "$SPEC_FILE"; then
 
 ---
 [Codex Worker Output Contract]
-Begin your final response with a single status line: strictly `STATUS: DONE` or `STATUS: BLOCKED`.
+Begin your final response with a single status line: strictly `STATUS: DONE` or `STATUS: BLOCKED` (no leading prefix or ✓).
 EOF
   INPUT_SPEC_FILE="$SPEC_STDIN_TMP"
   echo "[CODEX-WORKER] Note    : appended STATUS: DONE | BLOCKED contract to stdin (spec unchanged)"

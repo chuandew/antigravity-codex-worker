@@ -33,7 +33,7 @@ Run the following targeted command(s) inside the workspace before finishing and 
 ```
 
 ## 5. Required Final Summary Format
-Begin your final response with a single status line — strictly `STATUS: DONE` or `STATUS: BLOCKED` — followed by:
+Begin your final response with a single status line — strictly `STATUS: DONE` or `STATUS: BLOCKED` (no leading ✓, bullet, or prefix) — followed by:
 
 - **If `STATUS: DONE`**:
   1. **Changed Files**: List of every created/modified file and a 1-line summary of each change.

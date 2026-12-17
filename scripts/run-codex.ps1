@@ -211,7 +211,7 @@ function Get-SummaryStatus([string]$Path) {
         for ($i = 0; $i -lt 15; $i++) {
             $line = $reader.ReadLine()
             if ($null -eq $line) { break }
-            if ($line -match '^[\s#*_`]*STATUS[*_`]*:[\s*_`]*(DONE|BLOCKED)(?:$|[^\p{L}\p{Nd}])') {
+            if ($line -match '^(?:\s*[-•✓✔]\s+)?[\s#*_`]*STATUS[*_`]*:[\s*_`]*(DONE|BLOCKED)(?:$|[^\p{L}\p{Nd}])') {
                 return $Matches[1].ToUpperInvariant()
             }
         }
@@ -455,7 +455,7 @@ try {
     }
     $stdinContent = $specContent
     if ($stdinContent -notmatch '(?i)STATUS:\s*DONE') {
-        $stdinContent += "`n`n---`n[Codex Worker Output Contract]`nBegin your final response with a single status line: strictly ``STATUS: DONE`` or ``STATUS: BLOCKED``.`n"
+        $stdinContent += "`n`n---`n[Codex Worker Output Contract]`nBegin your final response with a single status line: strictly ``STATUS: DONE`` or ``STATUS: BLOCKED`` (no leading prefix or ✓).`n"
         Write-Host "[CODEX-WORKER] Note    : appended STATUS: DONE | BLOCKED contract to stdin (spec unchanged)"
     }
     $bytes = $utf8NoBom.GetBytes($stdinContent)

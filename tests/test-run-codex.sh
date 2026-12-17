@@ -25,7 +25,7 @@ plain spec without status
 
 ---
 [Codex Worker Output Contract]
-Begin your final response with a single status line: strictly `STATUS: DONE` or `STATUS: BLOCKED`.
+Begin your final response with a single status line: strictly `STATUS: DONE` or `STATUS: BLOCKED` (no leading prefix or ✓).
 EOF
 export REAL_GIT
 REAL_GIT=$(command -v git)
@@ -317,17 +317,26 @@ receipt 'r["git_head_before"] == r["git_head_after"] == "UNBORN" and r["git_stat
 echo 'ok - untracked contents, modes, symlinks, clean commits, unborn HEAD and Git errors'
 
 check_header() {
-  HEADER=$1 expect_rc 0 "${run[@]}"
+  HEADER=$1 expect_rc 0 "${@:3}"
   receipt "r['summary_status'] == '$2'"
 }
-check_header 'STATUS: DONE (previously BLOCKED)' DONE
-check_header '**STATUS:** **BLOCKED**.' BLOCKED
-check_header "STATUS: \`DONE\`" DONE
-check_header 'status: done' DONE
-check_header $'# __sTaTuS__: __blocked__, later DONE\r\nSTATUS: DONE' BLOCKED
-check_header 'STATUS: DONEish' UNKNOWN
-check_header 'no status header' UNKNOWN
-check_header "$(printf 'line\n%.0s' {1..15})"$'\nSTATUS: DONE' UNKNOWN
+check_summary_headers() {
+  check_header 'STATUS: DONE (previously BLOCKED)' DONE "$@"
+  check_header '**STATUS:** **BLOCKED**.' BLOCKED "$@"
+  check_header 'STATUS: `DONE`' DONE "$@"
+  check_header 'status: done' DONE "$@"
+  check_header $'# __sTaTuS__: __blocked__, later DONE\r\nSTATUS: DONE' BLOCKED "$@"
+  check_header '✓ STATUS: DONE' DONE "$@"
+  check_header '✔ **STATUS: BLOCKED**' BLOCKED "$@"
+  check_header '- `STATUS: DONE`' DONE "$@"
+  check_header $'  •\tSTATUS: BLOCKED' BLOCKED "$@"
+  check_header '✓STATUS: DONE' UNKNOWN "$@"
+  check_header 'STATUS: DONEish' UNKNOWN "$@"
+  check_header 'no status header' UNKNOWN "$@"
+  check_header "$(printf 'line\n%.0s' {1..14})"$'\n✓ **STATUS: DONE**' DONE "$@"
+  check_header "$(printf 'line\n%.0s' {1..15})"$'\nSTATUS: DONE' UNKNOWN "$@"
+}
+check_summary_headers "${run[@]}"
 ACTION=silent expect_rc 0 "${run[@]}"
 receipt 'r["summary_status"] == "NONE" and r["status"] == "completed_no_summary"'
 ACTION=fail expect_rc 42 "${run[@]}"
@@ -445,11 +454,12 @@ params = script.split('\n)', 1)[0]
 # Workdir is the case-insensitive parameter name, so declaring it again would conflict.
 assert re.search(r"(?m)^\s*\[Alias\('Cwd', 'Cd'\)\]\s+\[string\]\$WorkDir\b", params)
 assert re.search(r"(?m)^\s*\[Alias\('SkipGitRepoCheck'\)\]\s+\[switch\]\$SkipGitCheck\b", params)
+assert r"if ($line -match '^(?:\s*[-•✓✔]\s+)?[\s#*_`]*STATUS" in script
 lines = [line.strip() for line in script.splitlines()]
 resume = lines.index("if ($ResumeLast) { $codexArgs += @('resume', '--last') }")
 assert lines[resume + 1] == """$codexArgs += @('-c', 'approval_policy="never"')"""
 PY
-echo 'ok - PowerShell aliases and unconditional approval policy after ResumeLast handling'
+echo 'ok - PowerShell aliases, summary prefix regex and unconditional approval policy after ResumeLast handling'
 
 if command -v pwsh >/dev/null 2>&1 && [[ $(uname -s) != *NT* ]]; then
   pscommand=("$(command -v pwsh)" -NoProfile -File "${launcher%.sh}.ps1")
@@ -460,6 +470,8 @@ if command -v pwsh >/dev/null 2>&1 && [[ $(uname -s) != *NT* ]]; then
   pslauncher=("${pscommand[@]}" -WorkDir "$repo")
   psbase=("${pslauncher[@]}" -SpecFile "$spec")
   psrun=("${psbase[@]}" -SummaryFile "$summary")
+  check_summary_headers "${psrun[@]}"
+  echo 'ok - PowerShell summary parser'
   check_passthrough "${psrun[@]}"
   check_append "${pslauncher[@]}" -SpecFile "$plain_spec" -SummaryFile "$summary"
   standalone="$fallback_home/.codex/packages/standalone/current/bin"

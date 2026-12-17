@@ -42,7 +42,7 @@ Run and ensure all pass:
 ```
 
 ## 5. Required Final Summary Format
-Begin your final response with a single status line — strictly `STATUS: DONE` or `STATUS: BLOCKED` — followed by:
+Begin your final response with a single status line — strictly `STATUS: DONE` or `STATUS: BLOCKED` (no leading ✓, bullet, or prefix) — followed by:
 
 - **If `STATUS: DONE`**:
   1. **Confirmed Root Cause**: File, line, and mechanism of the defect.
