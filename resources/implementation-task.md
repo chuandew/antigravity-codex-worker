@@ -14,11 +14,12 @@
   - Do NOT touch `.codex-tasks/`.
   - **Early-Stop on Blockers (`STATUS: BLOCKED`)**:
     - Do NOT guess or hack around a real blocker. Stop immediately and report `STATUS: BLOCKED` if: (a) a spec assumption contradicts the actual codebase, (b) an unresolved design/semantic choice with multiple valid options is not decided here, or (c) finishing requires editing files outside the allowed scope above.
-  - **No Over-Defensive Coding**:
-    - Validate inputs ONLY at system boundaries (API/CLI/external I/O); trust internal function contracts and static types — do NOT add redundant null/type checks inside internal helpers.
-    - Prefer fail-fast over silent fallbacks or speculative `try/catch` blocks.
-    - Do NOT introduce single-use abstractions, compatibility shims, or "just-in-case" branches not requested in the spec.
-    - Avoid obvious line-by-line narration comments; only comment non-obvious invariants or "why".
+  - **Systems Code Taste & Craft**:
+    - **SSOT & Valid-by-Construction**: Do NOT duplicate state/caches already maintained by an authoritative lower layer. Publish only valid, initialized objects (no `nullptr` sentinels on concurrent read paths); eliminate special-case branches through clean data structures and deep, narrow interfaces.
+    - **Ownership, RAII & Hot/Cold Restraint**: Encode ownership and lock scope in types (non-copyable or explicit move-only RAII guards; never return raw non-owning handles across lock release). Keep cold paths simple (plain mutex); use sharded/lock-free atomics only on hot paths with explicit memory-order & lock-order comments.
+    - **Trust-Boundary Discipline**: Validate untrusted inputs strictly at system boundaries (API/CLI/wire/disk); trust internal contracts and fail-fast via assertions rather than masking bugs with silent fallbacks or speculative `try/catch`.
+    - **Flat, Minimal & Honest Tests**: Prefer flat control flow with early returns and explicit `enum class` state machines over multi-`bool` flag combinations; follow the Rule of Three (avoid single-use thin wrappers or premature abstractions); never add white-box `#ifdef *_TEST` state getters to production code (verify public contracts + deterministic sync points with honest assertions).
+    - **Naming, Diagnostics & High-Signal Comments**: Put units in variable names (`timeout_ms`, `offset_bytes`), expose blocking/failure cost in verbs (`try_*`, `*AndWait`), attach context (`ino`/`fh`/`offset`/status) to errors without swallowing root errors, and comment only non-obvious ownership, lock order (`A ; B` non-nested vs `A -> B` nested), memory-order pairing, or "why".
 
 ## 3. Architectural Design & Implementation Plan
 <!-- Provide concrete, unambiguous engineering instructions: data models, function/method signatures, algorithms, error handling, and edge cases. -->

@@ -270,6 +270,30 @@ START_EPOCH=$(date +%s)
 RUN_STATUS=failed
 PENDING_SIGNAL=0
 DEFER_SIGNAL=0
+TASTE_GATE_STATUS="skipped"
+TASTE_GATE_ERRORS=0
+TASTE_GATE_WARNINGS=0
+
+run_taste_gate() {
+  local gate="${CODEX_TASTE_GATE_BIN:-${HOME:-}/KnowledgeLibrary/inbox/agents/tools/code-taste-gate/taste-gate.py}"
+  local out rc=0 header
+  [[ "${CODEX_TASTE_GATE_DISABLE:-0}" != "1" ]] || return 0
+  [[ "$RUN_STATUS" == "completed" && "$SKIP_GIT_CHECK" == "0" && "$SANDBOX" != "read-only" ]] || return 0
+  [[ -n "$gate" && -f "$gate" ]] || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+  out=$(python3 -B "$gate" --repo "$EXEC_WORK_DIR" 2>&1) || rc=$?
+  printf '%s\n' "$out"
+  header=${out%%$'\n'*}
+  if [[ "$header" =~ errors=([0-9]+)[[:space:]]+warnings=([0-9]+) ]]; then
+    TASTE_GATE_ERRORS=${BASH_REMATCH[1]}
+    TASTE_GATE_WARNINGS=${BASH_REMATCH[2]}
+    if (( TASTE_GATE_ERRORS > 0 )); then TASTE_GATE_STATUS="fail"
+    elif (( TASTE_GATE_WARNINGS > 0 )); then TASTE_GATE_STATUS="warn"
+    else TASTE_GATE_STATUS="pass"; fi
+  elif (( rc != 0 )); then
+    TASTE_GATE_STATUS="error"
+  fi
+}
 
 release_lockdir() {
   local lock=$1
@@ -407,7 +431,10 @@ write_meta() {
   "git_head_before": "${GIT_HEAD_BEFORE}",
   "git_head_after": "${git_head_after}",
   "git_dirty_after": ${git_dirty_after},
-  "git_state_changed": ${git_state_changed}
+  "git_state_changed": ${git_state_changed},
+  "taste_gate_status": "$(json_escape "$TASTE_GATE_STATUS")",
+  "taste_gate_errors": ${TASTE_GATE_ERRORS},
+  "taste_gate_warnings": ${TASTE_GATE_WARNINGS}
 }
 EOF
   ) && mv -f "${META_FILE}.tmp.$$" "$META_FILE"
@@ -630,5 +657,6 @@ CODEX_PID=0
 if (( rc )); then RUN_STATUS=failed
 elif [[ -s "$SUMMARY_FILE" ]]; then RUN_STATUS=completed
 else RUN_STATUS=completed_no_summary; fi
+run_taste_gate
 echo "[CODEX-WORKER] $RUN_STATUS (exit $rc). Receipt: $META_FILE"
 exit "$rc"

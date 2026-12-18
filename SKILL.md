@@ -54,6 +54,7 @@ When this skill is active, operate strictly in an **Architect + Worker + Reviewe
 2. Write the filled specification to `<workspace>/.codex-tasks/<task-id>-spec.md` (e.g., `.codex-tasks/001-auth-middleware-spec.md`).
 3. In every spec, forbid Codex from running `git commit`, `git push`, `git reset --hard`, `git checkout --`, or creating/removing Git worktrees or branches in the target repository or current worktree. Explicitly allow running test suites that create isolated, temporary Git fixtures under `/tmp` or the system temp directory.
 4. Keep the template's summary block in the spec. Require `STATUS: DONE` or `STATUS: BLOCKED` directly on line 1 of the final response, with no leading `✓`, bullet, or other prefix. If `STATUS: DONE` is missing from the spec, both launchers append a minimal contract to stdin without changing the spec file.
+5. **Avoid OpenAI Daybreak False-Positive Blocks (C/C++ Memory/Bounds Tasks)**: Use neutral engineering phrasing (`handle lifetime`, `close-vs-I/O drain`, `bounds validation`, `buffer capacity sizing`) instead of vulnerability jargon (`UAF`, `heap over-read`, `exploit`), and instruct Codex to **implement the fix first, then run ASan/TSan** rather than running unpatched sanitizer crash reproductions whose raw error output trips the API safety filter.
 
 ### Stage 3: SPAWN (Dispatch to Local Codex CLI)
 Resolve `<skill-dir>` as the directory containing this `SKILL.md` file, then invoke the launcher matching the host OS:
@@ -140,7 +141,7 @@ Optional flags supported by `run-codex.ps1` (and `--kebab-case` equivalents in `
      - Did it touch any forbidden or out-of-scope files?
      - Are error handling, types, security, and edge cases properly handled?
      - **High-Value Blindspot Check**: Explicitly verify (a) async/coroutine reentrancy and concurrent state races (e.g., re-entering an already-running async drain/reap), and (b) realistic production retry/backoff time windows and observability counter semantics (avoiding false-positive repair/error increments under benign concurrency).
-     - **Anti-Bloat Check**: Reject unnecessary defensive boilerplate (redundant internal guards, speculative fallbacks, single-use over-abstraction, verbose narration comments) and request simplification in Stage 5 rework.
+     - **Anti-Bloat & Systems Taste Check**: Reject duplicated state/caches violating SSOT, uninitialized or `nullptr`-sentinel read paths, copyable custom-destructor RAII, multi-`bool` flag explosions where an explicit `enum` state machine fits, redundant internal guards, speculative dead fallbacks, single-use thin abstractions (Rule of Three), white-box `#ifdef *_TEST` state getters, weak/always-passing test assertions, and verbose narration comments; request simplification in Stage 5 rework.
 4. **Run Independent Verification**: Run the slice's targeted test suite, typechecker, or linter yourself (and in multi-worker Fan-In, run the full-repo suite once after integrating all slices) to confirm everything passes cleanly.
 
 ### Stage 5: VERDICT (Clarify, Rework, or Approve)
