@@ -141,7 +141,7 @@ Optional flags supported by `run-codex.ps1` (and `--kebab-case` equivalents in `
      - Did it touch any forbidden or out-of-scope files?
      - Are error handling, types, security, and edge cases properly handled?
      - **High-Value Blindspot Check**: Explicitly verify (a) async/coroutine reentrancy and concurrent state races (e.g., re-entering an already-running async drain/reap), and (b) realistic production retry/backoff time windows and observability counter semantics (avoiding false-positive repair/error increments under benign concurrency).
-     - **Anti-Bloat & Systems Taste Check**: Reject duplicated state/caches violating SSOT, uninitialized or `nullptr`-sentinel read paths, copyable custom-destructor RAII, multi-`bool` flag explosions where an explicit `enum` state machine fits, redundant internal guards, speculative dead fallbacks, single-use thin abstractions (Rule of Three), white-box `#ifdef *_TEST` state getters, weak/always-passing test assertions, and verbose narration comments; request simplification in Stage 5 rework.
+     - **Anti-Bloat & Systems Taste Check**: Verify the diff against the SSOT systems code-taste & concurrency gates (auto-injected on write tasks via `CODEX_TASTE_RULE_FILE` / default KnowledgeLibrary card, plus `taste-gate.py`) — reject SSOT/RAII/trust-boundary violations, multi-`bool` state explosions, premature abstractions, white-box test hooks, and weak assertions; request simplification in Stage 5 rework.
 4. **Run Independent Verification**: Run the slice's targeted test suite, typechecker, or linter yourself (and in multi-worker Fan-In, run the full-repo suite once after integrating all slices) to confirm everything passes cleanly.
 
 ### Stage 5: VERDICT (Clarify, Rework, or Approve)

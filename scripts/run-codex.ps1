@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
     [string]$SpecFile,
@@ -454,6 +454,21 @@ try {
         $info.Arguments = '/d /v:on /s /c "!CW_SHIM! ' + ($refs -join ' ') + '"'
     }
     $stdinContent = $specContent
+    if ($Sandbox -ne 'read-only' -and $env:CODEX_TASTE_RULES_DISABLE -ne '1' -and -not $stdinContent.Contains('<!-- code-taste-rules:start -->')) {
+        $tasteRuleFile = if ($env:CODEX_TASTE_RULE_FILE) { $env:CODEX_TASTE_RULE_FILE } elseif ($HOME) { Join-Path $HOME 'KnowledgeLibrary/AIBrain/记忆库/强制规则/强制规则_系统代码品味与PR.md' } else { '' }
+        if ($tasteRuleFile -and [IO.File]::Exists($tasteRuleFile)) {
+            $rawRules = [IO.File]::ReadAllText($tasteRuleFile, $utf8NoBom)
+            $startMark = '<!-- code-taste-rules:start -->'
+            $endMark = '<!-- code-taste-rules:end -->'
+            $si = $rawRules.IndexOf($startMark, [StringComparison]::Ordinal)
+            $ei = $rawRules.IndexOf($endMark, [StringComparison]::Ordinal)
+            $excerpt = if ($si -ge 0 -and $ei -gt $si) { $rawRules.Substring($si + $startMark.Length, $ei - $si - $startMark.Length).Trim() } else { $rawRules.Trim() }
+            if ($excerpt) {
+                $stdinContent += "`n`n---`n[Systems Code Taste & Concurrency Gates (SSOT)]`n$startMark`n$excerpt`n$endMark`n"
+                Write-Host "[CODEX-WORKER] Note    : appended code-taste rules from $tasteRuleFile to stdin (spec unchanged)"
+            }
+        }
+    }
     if ($stdinContent -notmatch '(?i)STATUS:\s*DONE') {
         $stdinContent += "`n`n---`n[Codex Worker Output Contract]`nBegin your final response with a single status line: strictly ``STATUS: DONE`` or ``STATUS: BLOCKED`` (no leading prefix or ✓).`n"
         Write-Host "[CODEX-WORKER] Note    : appended STATUS: DONE | BLOCKED contract to stdin (spec unchanged)"

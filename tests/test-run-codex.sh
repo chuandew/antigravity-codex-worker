@@ -7,6 +7,7 @@ trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
 tmp=$(pwd -P)
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
+export CODEX_TASTE_RULES_DISABLE=1
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
 export GIT_AUTHOR_NAME=worker GIT_AUTHOR_EMAIL=worker@example.invalid
 export GIT_COMMITTER_NAME=$GIT_AUTHOR_NAME GIT_COMMITTER_EMAIL=$GIT_AUTHOR_EMAIL
@@ -445,6 +446,26 @@ HOME="$fallback_home" PATH="$clean_path" expect_rc 0 "$launcher" --spec-file "$s
 receipt 'r["status"] == "completed" and r["summary_status"] == "DONE"'
 [[ $(cat "$tmp/log") == *"Binary  : $fallback_home/.local/bin/codex"* ]] || fail 'did not fall back to ~/.local/bin/codex'
 echo 'ok - fallback to ~/.local/bin/codex when absent from PATH'
+
+taste_rule="$tmp/ssot-taste.md"
+cat > "$taste_rule" <<'EOF'
+IGNORED_HEAD
+<!-- code-taste-rules:start -->
+- SSOT_CODEX_TASTE_ALPHA
+<!-- code-taste-rules:end -->
+IGNORED_TAIL
+EOF
+CODEX_TASTE_RULES_DISABLE=0 CODEX_TASTE_RULE_FILE="$taste_rule" STDIN_FILE="$tmp/taste-write-stdin" expect_rc 0 "${run[@]}" --work-dir "$repo"
+grep -Fq 'SSOT_CODEX_TASTE_ALPHA' "$tmp/taste-write-stdin" || fail 'missing injected taste rules on write task'
+! grep -Fq 'IGNORED_HEAD' "$tmp/taste-write-stdin" || fail 'leaked text before start marker'
+! grep -Fq 'IGNORED_TAIL' "$tmp/taste-write-stdin" || fail 'leaked text after end marker'
+CODEX_TASTE_RULES_DISABLE=0 CODEX_TASTE_RULE_FILE="$taste_rule" STDIN_FILE="$tmp/taste-ro-stdin" expect_rc 0 "${run[@]}" --work-dir "$repo" --sandbox read-only
+! grep -Fq 'SSOT_CODEX_TASTE_ALPHA' "$tmp/taste-ro-stdin" || fail 'read-only task should not inject write taste rules'
+CODEX_TASTE_RULES_DISABLE=1 CODEX_TASTE_RULE_FILE="$taste_rule" STDIN_FILE="$tmp/taste-off-stdin" expect_rc 0 "${run[@]}" --work-dir "$repo"
+! grep -Fq 'SSOT_CODEX_TASTE_ALPHA' "$tmp/taste-off-stdin" || fail 'CODEX_TASTE_RULES_DISABLE=1 did not disable injection'
+CODEX_TASTE_RULES_DISABLE=0 CODEX_TASTE_RULE_FILE="$tmp/missing-taste.md" STDIN_FILE="$tmp/taste-missing-stdin" expect_rc 0 "${run[@]}" --work-dir "$repo"
+! grep -Fq 'Systems Code Taste' "$tmp/taste-missing-stdin" || fail 'missing taste rule file should fail open cleanly'
+echo 'ok - SSOT code-taste rule injection, read-only skip, disable flag and missing-file fail-open'
 
 python3 - "${launcher%.sh}.ps1" <<'PY'
 import re, sys

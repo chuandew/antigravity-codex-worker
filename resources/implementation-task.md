@@ -14,12 +14,7 @@
   - Do NOT touch `.codex-tasks/`.
   - **Early-Stop on Blockers (`STATUS: BLOCKED`)**:
     - Do NOT guess or hack around a real blocker. Stop immediately and report `STATUS: BLOCKED` if: (a) a spec assumption contradicts the actual codebase, (b) an unresolved design/semantic choice with multiple valid options is not decided here, or (c) finishing requires editing files outside the allowed scope above.
-  - **Systems Code Taste & Craft**:
-    - **SSOT & Valid-by-Construction**: Do NOT duplicate state/caches already maintained by an authoritative lower layer. Publish only valid, initialized objects (no `nullptr` sentinels on concurrent read paths); eliminate special-case branches through clean data structures and deep, narrow interfaces.
-    - **Ownership, RAII & Hot/Cold Restraint**: Encode ownership and lock scope in types (non-copyable or explicit move-only RAII guards; never return raw non-owning handles across lock release). Keep cold paths simple (plain mutex); use sharded/lock-free atomics only on hot paths with explicit memory-order & lock-order comments.
-    - **Trust-Boundary Discipline**: Validate untrusted inputs strictly at system boundaries (API/CLI/wire/disk); trust internal contracts and fail-fast via assertions rather than masking bugs with silent fallbacks or speculative `try/catch`.
-    - **Flat, Minimal & Honest Tests**: Prefer flat control flow with early returns and explicit `enum class` state machines over multi-`bool` flag combinations; follow the Rule of Three (avoid single-use thin wrappers or premature abstractions); never add white-box `#ifdef *_TEST` state getters to production code (verify public contracts + deterministic sync points with honest assertions).
-    - **Naming, Diagnostics & High-Signal Comments**: Put units in variable names (`timeout_ms`, `offset_bytes`), expose blocking/failure cost in verbs (`try_*`, `*AndWait`), attach context (`ino`/`fh`/`offset`/status) to errors without swallowing root errors, and comment only non-obvious ownership, lock order (`A ; B` non-nested vs `A -> B` nested), memory-order pairing, or "why".
+  - **Systems Code Taste & Craft**: Follow the SSOT code-taste & concurrency gates (auto-injected by the launcher when configured): preserve SSOT and RAII ownership, validate untrusted boundaries/overflows strictly, keep control flow flat (Rule of Three), and write honest public-contract tests without white-box hooks.
 
 ## 3. Architectural Design & Implementation Plan
 <!-- Provide concrete, unambiguous engineering instructions: data models, function/method signatures, algorithms, error handling, and edge cases. -->

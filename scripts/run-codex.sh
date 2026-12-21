@@ -618,21 +618,60 @@ echo "[CODEX-WORKER] Meta    : $META_FILE"
 echo "------------------------------------------------------------"
 
 INPUT_SPEC_FILE="$SPEC_FILE"
+NEED_STATUS_CONTRACT=0
 if ! grep -Eiq 'STATUS:[[:space:]]*DONE' "$SPEC_FILE"; then
+  NEED_STATUS_CONTRACT=1
+fi
+
+TASTE_RULE_FILE=""
+if [[ "$SANDBOX" != "read-only" && "${CODEX_TASTE_RULES_DISABLE:-0}" != "1" ]]; then
+  candidate_taste_rule="${CODEX_TASTE_RULE_FILE:-${HOME:-}/KnowledgeLibrary/AIBrain/记忆库/强制规则/强制规则_系统代码品味与PR.md}"
+  if [[ -n "$candidate_taste_rule" && -f "$candidate_taste_rule" && -r "$candidate_taste_rule" && -s "$candidate_taste_rule" ]] \
+      && ! grep -Fq '<!-- code-taste-rules:start -->' "$SPEC_FILE"; then
+    TASTE_RULE_FILE="$candidate_taste_rule"
+  fi
+fi
+
+if (( NEED_STATUS_CONTRACT )) || [[ -n "$TASTE_RULE_FILE" ]]; then
   spec_tmpdir=${TMPDIR:-/tmp}
   spec_tmpdir=${spec_tmpdir%/}
   DEFER_SIGNAL=1
   SPEC_STDIN_TMP=$(mktemp "${spec_tmpdir:-/tmp}/codex-worker-spec.XXXXXX")
   finish_critical_section
-  cat "$SPEC_FILE" - > "$SPEC_STDIN_TMP" <<'EOF'
+  cat "$SPEC_FILE" > "$SPEC_STDIN_TMP"
+  if [[ -n "$TASTE_RULE_FILE" ]]; then
+    taste_excerpt=$(awk '
+      /<!-- code-taste-rules:start -->/ { in_sec=1; found=1; next }
+      /<!-- code-taste-rules:end -->/   { in_sec=0; next }
+      in_sec { print }
+      END { if (!found) exit 42 }
+    ' "$TASTE_RULE_FILE" 2>/dev/null) || {
+      if (( $? == 42 )); then
+        taste_excerpt=$(cat "$TASTE_RULE_FILE")
+      else
+        taste_excerpt=""
+      fi
+    }
+    if [[ -n "$taste_excerpt" ]]; then
+      {
+        printf '\n\n---\n[Systems Code Taste & Concurrency Gates (SSOT)]\n<!-- code-taste-rules:start -->\n'
+        printf '%s\n' "$taste_excerpt"
+        printf '<!-- code-taste-rules:end -->\n'
+      } >> "$SPEC_STDIN_TMP"
+      echo "[CODEX-WORKER] Note    : appended code-taste rules from $TASTE_RULE_FILE to stdin (spec unchanged)"
+    fi
+  fi
+  if (( NEED_STATUS_CONTRACT )); then
+    cat >> "$SPEC_STDIN_TMP" <<'EOF'
 
 
 ---
 [Codex Worker Output Contract]
 Begin your final response with a single status line: strictly `STATUS: DONE` or `STATUS: BLOCKED` (no leading prefix or ✓).
 EOF
+    echo "[CODEX-WORKER] Note    : appended STATUS: DONE | BLOCKED contract to stdin (spec unchanged)"
+  fi
   INPUT_SPEC_FILE="$SPEC_STDIN_TMP"
-  echo "[CODEX-WORKER] Note    : appended STATUS: DONE | BLOCKED contract to stdin (spec unchanged)"
 fi
 
 set +m
