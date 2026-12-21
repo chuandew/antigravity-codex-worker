@@ -7,7 +7,8 @@ trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
 tmp=$(pwd -P)
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
-export CODEX_TASTE_RULES_DISABLE=1
+export XDG_CONFIG_HOME="$tmp/empty-xdg"
+unset CODEX_WORKER_CONFIG CODEX_TASTE_RULE_FILE CODEX_TASTE_GATE_BIN CODEX_TASTE_RULES_DISABLE CODEX_TASTE_GATE_DISABLE
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
 export GIT_AUTHOR_NAME=worker GIT_AUTHOR_EMAIL=worker@example.invalid
 export GIT_COMMITTER_NAME=$GIT_AUTHOR_NAME GIT_COMMITTER_EMAIL=$GIT_AUTHOR_EMAIL
@@ -455,17 +456,21 @@ IGNORED_HEAD
 <!-- code-taste-rules:end -->
 IGNORED_TAIL
 EOF
-CODEX_TASTE_RULES_DISABLE=0 CODEX_TASTE_RULE_FILE="$taste_rule" STDIN_FILE="$tmp/taste-write-stdin" expect_rc 0 "${run[@]}" --work-dir "$repo"
+CODEX_TASTE_RULE_FILE="$taste_rule" STDIN_FILE="$tmp/taste-write-stdin" expect_rc 0 "${run[@]}" --work-dir "$repo"
 grep -Fq 'SSOT_CODEX_TASTE_ALPHA' "$tmp/taste-write-stdin" || fail 'missing injected taste rules on write task'
 ! grep -Fq 'IGNORED_HEAD' "$tmp/taste-write-stdin" || fail 'leaked text before start marker'
 ! grep -Fq 'IGNORED_TAIL' "$tmp/taste-write-stdin" || fail 'leaked text after end marker'
-CODEX_TASTE_RULES_DISABLE=0 CODEX_TASTE_RULE_FILE="$taste_rule" STDIN_FILE="$tmp/taste-ro-stdin" expect_rc 0 "${run[@]}" --work-dir "$repo" --sandbox read-only
+CODEX_TASTE_RULE_FILE="$taste_rule" STDIN_FILE="$tmp/taste-ro-stdin" expect_rc 0 "${run[@]}" --work-dir "$repo" --sandbox read-only
 ! grep -Fq 'SSOT_CODEX_TASTE_ALPHA' "$tmp/taste-ro-stdin" || fail 'read-only task should not inject write taste rules'
 CODEX_TASTE_RULES_DISABLE=1 CODEX_TASTE_RULE_FILE="$taste_rule" STDIN_FILE="$tmp/taste-off-stdin" expect_rc 0 "${run[@]}" --work-dir "$repo"
 ! grep -Fq 'SSOT_CODEX_TASTE_ALPHA' "$tmp/taste-off-stdin" || fail 'CODEX_TASTE_RULES_DISABLE=1 did not disable injection'
-CODEX_TASTE_RULES_DISABLE=0 CODEX_TASTE_RULE_FILE="$tmp/missing-taste.md" STDIN_FILE="$tmp/taste-missing-stdin" expect_rc 0 "${run[@]}" --work-dir "$repo"
+CODEX_TASTE_RULE_FILE="$tmp/missing-taste.md" STDIN_FILE="$tmp/taste-missing-stdin" expect_rc 0 "${run[@]}" --work-dir "$repo"
 ! grep -Fq 'Systems Code Taste' "$tmp/taste-missing-stdin" || fail 'missing taste rule file should fail open cleanly'
-echo 'ok - SSOT code-taste rule injection, read-only skip, disable flag and missing-file fail-open'
+mkdir -p "$tmp/xdg-cfg/codex-worker"
+printf 'CODEX_TASTE_RULE_FILE="%s"\n' "$taste_rule" > "$tmp/xdg-cfg/codex-worker/env"
+XDG_CONFIG_HOME="$tmp/xdg-cfg" STDIN_FILE="$tmp/taste-xdg-stdin" expect_rc 0 "${run[@]}" --work-dir "$repo"
+grep -Fq 'SSOT_CODEX_TASTE_ALPHA' "$tmp/taste-xdg-stdin" || fail 'XDG config codex-worker/env did not inject taste rules'
+echo 'ok - SSOT code-taste rule injection (env + XDG config), read-only skip, disable flag and missing-file fail-open'
 
 python3 - "${launcher%.sh}.ps1" <<'PY'
 import re, sys

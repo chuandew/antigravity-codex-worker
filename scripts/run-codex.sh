@@ -274,8 +274,38 @@ TASTE_GATE_STATUS="skipped"
 TASTE_GATE_ERRORS=0
 TASTE_GATE_WARNINGS=0
 
+load_codex_worker_config() {
+  local cfg="${CODEX_WORKER_CONFIG:-${XDG_CONFIG_HOME:-${HOME:-}/.config}/codex-worker/env}"
+  [[ -n "$cfg" && -f "$cfg" && -r "$cfg" ]] || return 0
+  local line key val
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+    [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || continue
+    key="${BASH_REMATCH[2]}"
+    val="${BASH_REMATCH[3]}"
+    # Strip matching surrounding single or double quotes
+    if [[ "$val" =~ ^\"(.*)\"$ || "$val" =~ ^\'(.*)\'$ ]]; then
+      val="${BASH_REMATCH[1]}"
+    fi
+    if [[ -n "${HOME:-}" ]]; then
+      case "$val" in
+        "~/"*)     val="${HOME}/${val#\~/}" ;;
+        "\$HOME/"*) val="${HOME}/${val#\$HOME/}" ;;
+        "\${HOME}/"*) val="${HOME}/${val#\$\{HOME\}/}" ;;
+      esac
+    fi
+    case "$key" in
+      CODEX_TASTE_RULE_FILE) [[ -z "${CODEX_TASTE_RULE_FILE+x}" ]] && CODEX_TASTE_RULE_FILE="$val" ;;
+      CODEX_TASTE_GATE_BIN)  [[ -z "${CODEX_TASTE_GATE_BIN+x}"  ]] && CODEX_TASTE_GATE_BIN="$val" ;;
+    esac
+  done < "$cfg"
+}
+
+load_codex_worker_config
+
 run_taste_gate() {
-  local gate="${CODEX_TASTE_GATE_BIN:-${HOME:-}/KnowledgeLibrary/inbox/agents/tools/code-taste-gate/taste-gate.py}"
+  local gate="${CODEX_TASTE_GATE_BIN:-}"
   local out rc=0 header
   [[ "${CODEX_TASTE_GATE_DISABLE:-0}" != "1" ]] || return 0
   [[ "$RUN_STATUS" == "completed" && "$SKIP_GIT_CHECK" == "0" && "$SANDBOX" != "read-only" ]] || return 0
@@ -625,7 +655,7 @@ fi
 
 TASTE_RULE_FILE=""
 if [[ "$SANDBOX" != "read-only" && "${CODEX_TASTE_RULES_DISABLE:-0}" != "1" ]]; then
-  candidate_taste_rule="${CODEX_TASTE_RULE_FILE:-${HOME:-}/KnowledgeLibrary/AIBrain/记忆库/强制规则/强制规则_系统代码品味与PR.md}"
+  candidate_taste_rule="${CODEX_TASTE_RULE_FILE:-}"
   if [[ -n "$candidate_taste_rule" && -f "$candidate_taste_rule" && -r "$candidate_taste_rule" && -s "$candidate_taste_rule" ]] \
       && ! grep -Fq '<!-- code-taste-rules:start -->' "$SPEC_FILE"; then
     TASTE_RULE_FILE="$candidate_taste_rule"

@@ -455,7 +455,21 @@ try {
     }
     $stdinContent = $specContent
     if ($Sandbox -ne 'read-only' -and $env:CODEX_TASTE_RULES_DISABLE -ne '1' -and -not $stdinContent.Contains('<!-- code-taste-rules:start -->')) {
-        $tasteRuleFile = if ($env:CODEX_TASTE_RULE_FILE) { $env:CODEX_TASTE_RULE_FILE } elseif ($HOME) { Join-Path $HOME 'KnowledgeLibrary/AIBrain/记忆库/强制规则/强制规则_系统代码品味与PR.md' } else { '' }
+        $tasteRuleFile = if ($env:CODEX_TASTE_RULE_FILE) { $env:CODEX_TASTE_RULE_FILE } else { '' }
+        if (-not $tasteRuleFile) {
+            $cfgFile = if ($env:CODEX_WORKER_CONFIG) { $env:CODEX_WORKER_CONFIG } elseif ($env:XDG_CONFIG_HOME) { Join-Path $env:XDG_CONFIG_HOME 'codex-worker/env' } elseif ($HOME) { Join-Path $HOME '.config/codex-worker/env' } else { '' }
+            if ($cfgFile -and [IO.File]::Exists($cfgFile)) {
+                foreach ($cfgLine in [IO.File]::ReadAllLines($cfgFile, $utf8NoBom)) {
+                    if ($cfgLine -match '^\s*(?:export\s+)?CODEX_TASTE_RULE_FILE=(.*)$') {
+                        $val = $Matches[1].Trim()
+                        if (($val.StartsWith('"') -and $val.EndsWith('"')) -or ($val.StartsWith("'") -and $val.EndsWith("'"))) { $val = $val.Substring(1, $val.Length - 2) }
+                        if ($HOME) { $val = $val -replace '^(?:~|\$HOME|\$\{HOME\})/', "$HOME/" }
+                        $tasteRuleFile = $val
+                        break
+                    }
+                }
+            }
+        }
         if ($tasteRuleFile -and [IO.File]::Exists($tasteRuleFile)) {
             $rawRules = [IO.File]::ReadAllText($tasteRuleFile, $utf8NoBom)
             $startMark = '<!-- code-taste-rules:start -->'
