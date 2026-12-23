@@ -38,7 +38,7 @@ Antigravity (Gemini / Opus)           Workspace (.codex-tasks/)           OpenAI
 - **Parallel worktrees, Wave Contract & Slice Verifier** — Run one worker in place or give each of 2, 3, or 5 workers a separate worktree. For isolated runs, pass `--work-dir <source-repo> --worktree-dir <wt> --worktree-branch <br>` so the launcher handles locking, ownership checks, rollback, and receipts. Multi-slice waves can share one read-only `.codex-tasks/<wave-id>-contract.md` (SSOT frozen interfaces + disjoint ownership matrix) and delegate per-slice diff/test acceptance to independent Slice Verifier subagents (`resources/slice-verifier.md`) so raw diffs don't bloat Coordinator context.
 - **Fan-In** — Before staging or applying patches, run `git status --porcelain -uall` in every approved worktree and verify **zero overlap** across changed paths, including untracked files. Resolve overlaps and recheck before proceeding. Apply patches to the clean target, leave changes uncommitted, and run the full suite before cleanup.
 - **Early-Stop `STATUS: BLOCKED` Protocol**: Workers stop immediately and escalate contradictions, missing architectural decisions, or any out-of-scope file requirement instead of guessing; clarifications resume the same session with distinct summary receipts without consuming code-rework rounds.
-- **Structured Run Receipts & Watertight Fingerprints**: Every run past CLI validation (including setup failures, completion, errors, and bounded process-group interrupts) atomically writes `<task-id>-meta.json` with status, exit code, launcher & real Codex PIDs, duration, summary status, `git_head_before/after`, and a full working-tree fingerprint covering tracked diffs, staged diffs, `HEAD`, and untracked file contents/modes.
+- **Structured Run Receipts, Timeout & Failure Classification**: Every run past CLI validation (including setup failures, completion, timeouts, errors, and bounded process-group interrupts) atomically writes `<task-id>-meta.json` with status, exit code, `timeout_sec`, structured `failure_reason` (`rate_limited`, `daybreak_blocked`, `auth_error`, `sandbox_error`, `network_error`, `timeout`, etc.), launcher & real Codex PIDs, duration, summary status, `git_head_before/after`, and a full working-tree fingerprint. Pass `--timeout <sec>` (`-TimeoutSeconds`) for per-slice soft timeouts that preserve partial worktree edits, and `--roster-file <tsv>` (`-RosterFile`) for a concurrent-safe live wave status board.
 - **Clean Git Hygiene**: Safely registers `.codex-tasks/` in local Git `info/exclude` under a repo lock (skipping `--skip-git-check` and tolerating CRLF) so task artifacts never pollute `git status` or tracked `.gitignore`.
 - **Session-Preserving Rework**: Failed acceptance gates resume the exact Codex session (`resume --last`) with file/line review feedback.
 
@@ -71,6 +71,8 @@ Run `bash scripts/run-codex.sh -h` or use `--help` to list the canonical flags.
 | Option | Bash aliases | PowerShell spellings |
 | --- | --- | --- |
 | `--work-dir` | `--cwd`, `--workdir`, `--cd` | `-WorkDir`, `-Cwd`, `-Cd` |
+| `--timeout` | `--timeout-sec` | `-TimeoutSeconds`, `-Timeout` |
+| `--roster-file` | — | `-RosterFile` |
 | `--skip-git-check` (in-place only) | `--skip-git-repo-check` | `-SkipGitCheck`, `-SkipGitRepoCheck` |
 
 Try these prompts in Antigravity.
@@ -112,6 +114,8 @@ chmod +x ~/.gemini/config/skills/codex-worker/scripts/run-codex.sh
 | 标准参数 | Bash 别名 | PowerShell 写法 |
 | --- | --- | --- |
 | `--work-dir` | `--cwd`、`--workdir`、`--cd` | `-WorkDir`、`-Cwd`、`-Cd` |
+| `--timeout` | `--timeout-sec` | `-TimeoutSeconds`、`-Timeout` |
+| `--roster-file` | — | `-RosterFile` |
 | `--skip-git-check`（仅限原地运行） | `--skip-git-repo-check` | `-SkipGitCheck`、`-SkipGitRepoCheck` |
 
 在 Antigravity 中可以这样说。

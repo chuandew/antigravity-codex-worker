@@ -31,7 +31,14 @@ Begin your final response with a single status line: strictly `STATUS: DONE` or 
 EOF
 export REAL_GIT
 REAL_GIT=$(command -v git)
+export REAL_TEE
+REAL_TEE=$(command -v tee)
 export PATH="$tmp/bin:$PATH"
+cat > "$tmp/bin/tee" <<'MOCK'
+#!/usr/bin/env bash
+if [[ -n ${TEE_PID_FILE:-} ]]; then echo "$$" > "$TEE_PID_FILE"; fi
+exec "$REAL_TEE" "$@"
+MOCK
 cat > "$tmp/bin/git" <<'MOCK'
 #!/usr/bin/env bash
 if [[ -n ${GIT_CALL_LOG:-} ]]; then echo called >> "$GIT_CALL_LOG"; fi
@@ -70,6 +77,7 @@ fi
 if [[ ${ACTION:-} == broken-pipe ]]; then exec 0<&-; sleep 0.2; exit 42; fi
 [[ $image == "${EXPECT_IMAGE:-}" ]]
 if [[ -n ${STDIN_FILE:-} ]]; then cat > "$STDIN_FILE"; else cmp - "$EXPECTED_SPEC"; fi
+if [[ -n ${STDERR_MSG:-} ]]; then printf '%s\n' "$STDERR_MSG" >&2; fi
 case ${ACTION:-noop} in
   dirty) printf 'edit\n' >> tracked ;;
   untracked) printf 'updated\n' > "$FILENAME" ;;
@@ -77,6 +85,12 @@ case ${ACTION:-noop} in
   link) ln -sfn beta "$FILENAME" ;;
   commit) printf 'commit\n' >> tracked; git add tracked; git commit -qm mock ;;
   hold) echo ready > "$READY"; for ((i=0;i<200;i++)); do [[ ! -f $RELEASE ]] || break; sleep 0.05; done ;;
+  sleep)
+    printf 'partial edit\n' > partial
+    sleep 30 &
+    echo "$$ $!" > "$READY"
+    wait
+    ;;
   signal)
     exec python3 - "$READY" "$MARKER" <<'PY'
 import os, signal, sys, time
@@ -123,6 +137,35 @@ wait_ready() {
   local i
   for ((i=0; i<200; i++)); do [[ ! -s $1 ]] || return 0; sleep 0.05; done
   fail "timed out waiting for $1"
+}
+check_capture_cleanup() {
+  if compgen -G "$tmp/tdir/codex-worker-*" >/dev/null; then fail 'launcher leaked temp files or FIFO'; fi
+  [[ -s $1 ]] || fail 'stderr tee did not start'
+  ! kill -0 "$(cat "$1")" 2>/dev/null || fail 'stderr tee survived launcher'
+}
+
+check_roster() {
+  python3 - "$@" <<'PY'
+import json, re, sys
+from pathlib import Path
+roster = Path(sys.argv[1])
+rows = [line.split('\t') for line in roster.read_text(encoding='utf-8').splitlines()]
+assert rows.pop(0) == 'task branch status summary_status failure_reason duration_sec git_dirty_after updated_at meta_file'.split()
+expected = {}
+for path in sys.argv[2:]:
+    meta = Path(path).resolve()
+    r = json.loads(meta.read_text(encoding='utf-8'))
+    task = re.sub(r'[-.]meta\.json$', '', meta.name) or meta.name
+    dirty = r['git_dirty_after']
+    fields = [task, r['worktree_branch'] or '-', r['status'], r['summary_status'], r['failure_reason'] or '-',
+              str(r['duration_sec']), '-' if dirty is None else str(dirty), r['finished_at'], str(meta)]
+    row = [re.sub(r'[\t\r\n]', ' ', value) for value in fields]
+    expected[row[-1]] = row
+assert len(rows) == len(expected) and all(len(row) == 9 for row in rows), rows
+assert {row[-1]: row for row in rows} == expected, (rows, expected)
+assert not Path(str(roster) + '.lock').exists()
+assert not list(roster.parent.glob(roster.name + '.tmp.*'))
+PY
 }
 
 model=$'test\001\b\f\t\r\n"\\model'
@@ -181,6 +224,9 @@ for option in -h --help; do
   expect_rc 0 "$launcher" "$option"
   grep -Fq -- '--work-dir' "$tmp/log" || fail "missing --work-dir for $option"
   grep -Fq -- '--spec-file' "$tmp/log" || fail "missing --spec-file for $option"
+  for flag in --timeout --timeout-sec --roster-file; do
+    grep -Fq -- "$flag" "$tmp/log" || fail "missing $flag for $option"
+  done
   expect_rc 0 "$launcher" --summary-file "$summary" --meta-file "$meta" "$option"
   [[ ! -e $summary && ! -e $meta ]] || fail "$option created artifacts"
   printf 'saved summary' > "$summary"
@@ -210,6 +256,7 @@ check_passthrough "${run[@]}"
 check_append "${plain_run[@]}"
 echo 'ok - Bash stdin contract, byte-for-byte pass-through and cleanup'
 ACTION=dirty expect_rc 0 "${run[@]}"
+receipt 'r["timeout_sec"] == 0 and r["failure_reason"] == ""'
 receipt 'r["status"] == "completed" and r["summary_status"] == "DONE" and r["git_state_changed"] is True and r["codex_pid"] > 0 and r["git_head_before"] == r["git_head_after"] and len(r["git_head_after"]) >= 40'
 echo 'ok - in-place run, empty images and JSON receipt'
 check_resume "${run[@]}" --resume-last --model "$model" --reasoning-effort high
@@ -217,9 +264,22 @@ echo 'ok - non-interactive approval policy on fresh and resumed runs with option
 
 wt="$tmp/nested/linked worktree"
 worktree=(--worktree-dir "$wt" --worktree-branch worker)
-for option in --spec-file --summary-file --meta-file --work-dir --worktree-dir --worktree-branch --base-ref --sandbox --model --reasoning-effort --image; do
+saved_meta=$(cat "$meta")
+for option in --spec-file --summary-file --meta-file --work-dir --worktree-dir --worktree-branch --base-ref --sandbox --model --reasoning-effort --image --timeout --timeout-sec --roster-file; do
   expect_rc 2 "${run[@]}" "${worktree[@]}" "$option"
 done
+for value in -1 bogus 1.5 ""; do
+  expect_rc 2 "${run[@]}" "${worktree[@]}" --timeout "$value"
+done
+ln -s "$tmp/missing-roster" "$tmp/roster-link"
+ln "$spec" "$tmp/spec-hardlink"
+mkfifo "$tmp/roster-pipe"
+for path in "$tmp/new/" "$tmp/out" "$tmp/roster-link" "$tmp/roster-pipe" "$repo/tracked" \
+            "$tmp/spec-hardlink" "$spec" "$summary" "$tmp/out/../out/task-meta.json"; do
+  expect_rc 2 "${run[@]}" "${worktree[@]}" --roster-file "$path"
+done
+[[ $(cat "$meta") == "$saved_meta" && ! -e $wt && -L $tmp/roster-link ]] || fail 'invalid timeout or roster mutated artifacts'
+echo 'ok - timeout and roster validation, collisions and tracked output protection'
 expect_rc 2 "${run[@]}" "${worktree[@]}" --image absent
 expect_rc 2 "${run[@]}" "${worktree[@]}" --sandbox illegal
 expect_rc 2 "${run[@]}" "${worktree[@]}" --reasoning-effort wrong
@@ -231,13 +291,13 @@ for option in --skip-git-check --skip-git-repo-check; do
 done
 expect_rc 2 "${run[@]}" --worktree-branch worker
 expect_rc 2 "${run[@]}" --base-ref HEAD
-saved_meta=$(cat "$meta")
-for option in --summary-file --meta-file; do
+for option in --summary-file --meta-file --roster-file; do
   expect_rc 2 "${run[@]}" "${worktree[@]}" "$option" "$wt/nested/output"
   expect_rc 2 "${run[@]}" "${worktree[@]}" "$option" "$wt"
 done
 git -C "$repo" config core.ignorecase true
 expect_rc 2 "${run[@]}" "${worktree[@]}" --meta-file "$tmp/nested/LINKED WORKTREE/meta"
+expect_rc 2 "${run[@]}" "${worktree[@]}" --roster-file "$tmp/nested/LINKED WORKTREE/roster"
 git -C "$repo" config --unset core.ignorecase
 [[ $(cat "$meta") == "$saved_meta" && -f $summary ]] || fail 'worktree output validation changed artifacts'
 [[ ! -e $wt && -z $(git -C "$repo" branch --list worker) ]] || fail 'invalid arguments created a worktree'
@@ -279,17 +339,21 @@ expect_rc 0 "${run[@]}" --worktree-dir "$tmp/other" --worktree-branch existing -
 echo 'ok - physical image paths, worktree ownership, branch and explicit base checks'
 
 # Fail Git directory discovery for the write lock, after successful worktree add.
-FAIL_GIT=--git-dir expect_rc 2 "${run[@]}" --worktree-dir "$tmp/rollback" --worktree-branch doomed
+roster="$tmp/new folder/roster.tsv"
+FAIL_GIT=--git-dir expect_rc 2 "${run[@]}" --worktree-dir "$tmp/rollback" --worktree-branch doomed --roster-file "$roster"
 [[ ! -e $tmp/rollback && -z $(git -C "$repo" branch --list doomed) ]] || fail 'setup rollback incomplete'
 [[ $(git -C "$repo" worktree list --porcelain) != *"$tmp/rollback"* ]] || fail 'registration survived rollback'
 receipt 'r["status"] == "failed" and r["codex_pid"] is None and r["worktree_created"]'
+receipt 'r["failure_reason"] == "setup_error"'
+check_roster "$roster" "$meta"
 git -C "$repo" branch retained
 retained_tip=$(git -C "$repo" rev-parse refs/heads/retained)
 FAIL_GIT=--git-dir expect_rc 2 "${run[@]}" --worktree-dir "$tmp/rollback" --worktree-branch retained
 [[ ! -e $tmp/rollback && $(git -C "$repo" rev-parse refs/heads/retained) == "$retained_tip" ]] || fail 'rollback damaged existing branch'
 receipt 'r["worktree_created"] and r["codex_pid"] is None'
-INTERRUPT_ADD=1 expect_rc 143 "${run[@]}" --worktree-dir "$tmp/rollback" --worktree-branch doomed
-receipt 'r["status"] == "interrupted" and r["codex_pid"] is None'
+INTERRUPT_ADD=1 expect_rc 143 "${run[@]}" --worktree-dir "$tmp/rollback" --worktree-branch doomed --roster-file "$roster"
+receipt 'r["status"] == "interrupted" and r["codex_pid"] is None and r["failure_reason"] == "interrupted"'
+check_roster "$roster" "$meta"
 printf '#!/bin/sh\nexit 1\n' > "$repo/.git/hooks/post-checkout"
 chmod +x "$repo/.git/hooks/post-checkout"
 expect_rc 2 "${run[@]}" --worktree-dir "$tmp/rollback" --worktree-branch doomed
@@ -339,11 +403,84 @@ check_summary_headers() {
   check_header "$(printf 'line\n%.0s' {1..15})"$'\nSTATUS: DONE' UNKNOWN "$@"
 }
 check_summary_headers "${run[@]}"
-ACTION=silent expect_rc 0 "${run[@]}"
-receipt 'r["summary_status"] == "NONE" and r["status"] == "completed_no_summary"'
-ACTION=fail expect_rc 42 "${run[@]}"
-receipt 'r["status"] == "failed" and r["exit_code"] == 42'
+TMPDIR="$tmp/tdir" TEE_PID_FILE="$tmp/silent-tee" ACTION=silent expect_rc 0 "${run[@]}" --timeout 0
+check_capture_cleanup "$tmp/silent-tee"
+receipt 'r["summary_status"] == "NONE" and r["status"] == "completed_no_summary" and r["failure_reason"] == "none_summary"'
+TMPDIR="$tmp/tdir" TEE_PID_FILE="$tmp/fail-tee" ACTION=fail expect_rc 42 "${run[@]}"
+check_capture_cleanup "$tmp/fail-tee"
+receipt 'r["status"] == "failed" and r["exit_code"] == 42 and r["failure_reason"] == "nonzero_exit"'
 echo 'ok - summary parser, missing summary and nonzero Codex exit'
+
+check_failure() {
+  ACTION=fail STDERR_MSG="$1" expect_rc 42 "${run[@]}" --skip-git-check
+  grep -Fxq -- "$1" "$tmp/log" || fail 'missing Codex stderr'
+  receipt "r['status'] == 'failed' and r['exit_code'] == 42 and r['failure_reason'] == '$2'"
+}
+check_failure 'HTTP 429: daybreak' rate_limited
+check_failure 'RaTe_LIMIT exceeded' rate_limited
+check_failure 'insufficient_quota' rate_limited
+check_failure 'Unauthorized by DAYBREAK' daybreak_blocked
+check_failure 'Flagged by safety' daybreak_blocked
+check_failure 'sandbox failed (401)' auth_error
+check_failure 'Invalid-API_key' auth_error
+check_failure 'TLS handshake: Operation not permitted inside sandbox' sandbox_error
+check_failure 'BWrap: network error' sandbox_error
+check_failure 'port 14012: ECONNRESET' network_error
+check_failure '503 Service Unavailable' network_error
+check_failure 'pid 1429 port 4010 offset 42900 errno 1401' nonzero_exit
+echo 'ok - stderr classification, priority, case folding and HTTP code boundaries'
+
+ACTION=hold READY="$tmp/live-ready" RELEASE="$tmp/live-release" STDERR_MSG='live stderr' \
+  "${run[@]}" --skip-git-check --timeout-sec 008 --roster-file "$tmp/live.tsv" > "$tmp/live.log" 2> "$tmp/live.err" &
+holder=$!
+wait_ready "$tmp/live-ready"
+wait_ready "$tmp/live.err"
+wait_ready "$tmp/live.tsv"
+grep -Fxq 'live stderr' "$tmp/live.err" || fail 'stderr buffered until exit'
+[[ ! -e $meta ]] || fail 'hold exited before live observation'
+# Simulate a post-launch destination failure. The receipt must still publish.
+mv "$tmp/live.tsv" "$tmp/saved.tsv"
+mkdir "$tmp/live.tsv"
+touch "$tmp/live-release"
+wait "$holder"
+receipt 'r["status"] == "completed" and r["timeout_sec"] == 8 and r["failure_reason"] == ""'
+grep -Fq 'Warning: cannot update roster' "$tmp/live.err" || fail 'missing roster warning'
+[[ ! -e $tmp/live.tsv.lock ]] || fail 'failed roster update leaked lock'
+echo 'ok - live stderr, decimal timeout alias and nonfatal terminal roster error'
+
+wave="$tmp/wave.tsv"
+pids=()
+metas=()
+for i in 1 2 3 4 5; do
+  metas+=("$tmp/out/worker[$i].meta.json")
+  ACTION=hold READY="$tmp/ready-$i" RELEASE="$tmp/release-wave" "${run[@]}" --skip-git-check \
+    --summary-file "$tmp/out/worker[$i]" --roster-file "$wave" > "$tmp/wave-$i.log" 2>&1 &
+  pids+=("$!")
+done
+for i in 1 2 3 4 5; do wait_ready "$tmp/ready-$i"; done
+python3 - "$wave" "${metas[@]}" <<'PY'
+import re, sys, time
+from pathlib import Path
+wave = Path(sys.argv[1])
+for _ in range(100):
+    rows = wave.read_text().splitlines()[1:] if wave.exists() else []
+    if len(rows) == 5:
+        break
+    time.sleep(0.05)
+assert len(rows) == 5, rows
+for line, meta in zip(sorted(rows), sys.argv[2:]):
+    row = line.split('\t')
+    assert row[:7] == [Path(meta).name.split('.meta.json')[0], '-', 'running', '-', '-', '0', '-'], row
+    assert re.fullmatch(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ', row[7]), row
+    assert row[8:] == [meta] and not Path(meta).exists(), row
+PY
+touch "$tmp/release-wave"
+for pid in "${pids[@]}"; do wait "$pid" || fail 'concurrent roster worker failed'; done
+check_roster "$wave" "${metas[@]}"
+special_meta="$tmp/out/"$'literal\\name\tCR\rLF\n.json'
+ACTION=fail STDERR_MSG=daybreak expect_rc 42 "${run[@]}" --skip-git-check --meta-file "$special_meta" --roster-file "$wave"
+check_roster "$wave" "${metas[@]}" "$special_meta"
+echo 'ok - five concurrent running and terminal roster upserts, literal keys, TSV sanitization and cleanup'
 
 parallel="$tmp/parallel"
 new_repo "$parallel"
@@ -398,8 +535,46 @@ expect_rc 0 "${run[@]}" "${worktree[@]}"
 [[ ! -e $lock && ! -e $lock.reaping ]] || fail 'orphaned lock or reaper survived'
 echo 'ok - active writer exclusion, read-only coexistence and stale lock recovery'
 
+check_stopped() {
+  local pid state
+  for pid in "$@"; do
+    kill -0 "$pid" 2>/dev/null || continue
+    state=$(ps -o stat= -p "$pid" || true)
+    [[ $state == *Z* ]] || ! kill -0 "$pid" 2>/dev/null || fail "process $pid survived shutdown"
+  done
+}
+start=$SECONDS
+TMPDIR="$tmp/tdir" TEE_PID_FILE="$tmp/timeout-tee" READY="$tmp/timeout-ready" ACTION=sleep \
+  expect_rc 124 "${run[@]}" --worktree-dir "$tmp/timed" --worktree-branch timed --timeout 1 --roster-file "$roster"
+(( SECONDS - start < 10 )) || fail 'timeout exceeded termination bound'
+read -r parent child < "$tmp/timeout-ready"
+receipt "r['status'] == 'timed_out' and r['exit_code'] == 124 and r['timeout_sec'] == 1 and r['failure_reason'] == 'timeout' and r['codex_pid'] == $parent"
+receipt 'r["worktree_created"] and r["git_state_changed"] and r["git_dirty_after"] == 1'
+[[ $(cat "$tmp/timed/partial") == 'partial edit' && $(git -C "$tmp/timed" branch --show-current) == timed ]] || fail 'timeout lost worktree or edits'
+check_stopped "$parent" "$child"
+check_capture_cleanup "$tmp/timeout-tee"
+check_roster "$roster" "$meta"
+echo 'ok - timeout kills process group, preserves partial worktree edits and publishes receipt and roster'
+
+busy="$tmp/busy.tsv"
+mkdir "$busy.lock"
+echo "$$" > "$busy.lock/pid"
+READY="$tmp/busy-ready" ACTION=sleep "${base[@]}" --skip-git-check --roster-file "$busy" --timeout-sec 2 > "$tmp/busy.log" 2>&1 &
+worker=$!
+wait_ready "$tmp/busy-ready"
+for ((i=0; i<120; i++)); do [[ ! -s $meta ]] || break; sleep 0.05; done
+[[ -s $meta && $(cat "$busy.lock/pid") == "$$" ]] || fail 'roster contention delayed timeout or lost lock ownership'
+receipt 'r["status"] == "timed_out" and r["timeout_sec"] == 2'
+rm "$busy.lock/pid"
+rmdir "$busy.lock"
+rc=0
+wait "$worker" || rc=$?
+[[ $rc == 124 ]] || fail 'roster contention changed timeout exit code'
+check_roster "$busy" "$meta"
+echo 'ok - roster contention respects Codex deadline and retries after receipt publication'
+
 export READY="$tmp/signal-ready" MARKER="$tmp/late-write"
-TMPDIR="$tmp/tdir/" STDIN_FILE="$tmp/stdin" ACTION=signal "${plain_run[@]}" "${worktree[@]}" > "$tmp/signal.log" 2>&1 &
+TMPDIR="$tmp/tdir/" TEE_PID_FILE="$tmp/signal-tee" STDIN_FILE="$tmp/stdin" ACTION=signal "${plain_run[@]}" "${worktree[@]}" --roster-file "$roster" > "$tmp/signal.log" 2>&1 &
 worker=$!
 wait_ready "$READY"
 active_spec=$(compgen -G "$tmp/tdir/codex-worker-spec.*" || true)
@@ -422,13 +597,10 @@ kill "$watchdog" 2>/dev/null || true
 wait "$watchdog" 2>/dev/null || true
 [[ $rc == 143 && $((SECONDS - start)) -le 9 ]] || fail "unbounded or incorrect TERM exit ($rc)"
 [[ -n $active_spec ]] || fail 'missing stdin temp file during run'
-if compgen -G "$tmp/tdir/codex-worker-spec.*" >/dev/null; then fail 'interrupted run leaked stdin temp file'; fi
-receipt "r['status'] == 'interrupted' and r['exit_code'] == 143 and r['codex_pid'] == $parent"
-for pid in "$parent" "$child"; do
-  kill -0 "$pid" 2>/dev/null || continue
-  state=$(ps -o stat= -p "$pid" || true)
-  [[ $state == *Z* ]] || ! kill -0 "$pid" 2>/dev/null || fail "process $pid survived shutdown"
-done
+check_capture_cleanup "$tmp/signal-tee"
+receipt "r['status'] == 'interrupted' and r['failure_reason'] == 'interrupted' and r['exit_code'] == 143 and r['codex_pid'] == $parent"
+check_stopped "$parent" "$child"
+check_roster "$roster" "$meta"
 [[ ! -e $MARKER && ! -e $lock ]] || fail 'interrupted process wrote a late marker or leaked a lock'
 echo 'ok - bounded process-group termination and interrupted receipt'
 
@@ -443,6 +615,10 @@ for _d in "${_pdirs[@]}"; do
   [[ -n $_d && ! -x "$_d/codex" ]] || continue
   clean_path="$clean_path:$_d"
 done
+HOME="$tmp/empty-home" PATH="$clean_path" expect_rc 127 "${run[@]}" --roster-file "$roster"
+receipt 'r["status"] == "failed" and r["exit_code"] == 127 and r["codex_pid"] is None and r["failure_reason"] == "codex_not_found"'
+check_roster "$roster" "$meta"
+echo 'ok - missing Codex executable publishes failure receipt and roster'
 HOME="$fallback_home" PATH="$clean_path" expect_rc 0 "$launcher" --spec-file "$spec" --summary-file "$summary" --work-dir "$repo"
 receipt 'r["status"] == "completed" and r["summary_status"] == "DONE"'
 [[ $(cat "$tmp/log") == *"Binary  : $fallback_home/.local/bin/codex"* ]] || fail 'did not fall back to ~/.local/bin/codex'
@@ -486,6 +662,24 @@ resume = lines.index("if ($ResumeLast) { $codexArgs += @('resume', '--last') }")
 assert lines[resume + 1] == """$codexArgs += @('-c', 'approval_policy="never"')"""
 PY
 echo 'ok - PowerShell aliases, summary prefix regex and unconditional approval policy after ResumeLast handling'
+
+# Enable the new parity checks when the companion PowerShell changes land.
+ps_swarm=0
+# shellcheck disable=SC2016
+if grep -Fq '$TimeoutSeconds' "${launcher%.sh}.ps1"; then
+  ps_swarm=1
+  python3 - "${launcher%.sh}.ps1" <<'PY'
+import re, sys
+from pathlib import Path
+script = Path(sys.argv[1]).read_text(encoding='utf-8')
+params = script.split('\n)', 1)[0]
+assert re.search(r"\[Alias\('Timeout'\)\]\s*\[int\]\s*\$TimeoutSeconds\s*=\s*0\b", params)
+assert re.search(r'\[string\]\s*\$RosterFile\s*=\s*""', params)
+for field in ('timeout_sec', 'failure_reason'):
+    assert re.search(r'(?m)^\s*' + field + r'\s*=', script), field
+PY
+  echo 'ok - PowerShell timeout alias, roster parameter and receipt fields'
+fi
 
 if command -v pwsh >/dev/null 2>&1 && [[ $(uname -s) != *NT* ]]; then
   pscommand=("$(command -v pwsh)" -NoProfile -File "${launcher%.sh}.ps1")
@@ -571,7 +765,12 @@ try {
 } finally { $worker.Dispose() }
 PS
   ACTION=hold expect_rc 0 pwsh -NoProfile -File "$tmp/stop.ps1" "${launcher%.sh}.ps1" "$spec" "$summary" "$wt" "$model"
-  receipt 'len(r) == 25 and r["status"] == "interrupted" and r["exit_code"] == 130 and r["git_state_changed"] is False'
+  receipt 'r["status"] == "interrupted" and r["exit_code"] == 130 and r["git_state_changed"] is False'
+  if (( ps_swarm )); then
+    receipt 'len(r) == 27 and r["failure_reason"] == "interrupted" and r["timeout_sec"] == 0'
+  else
+    receipt 'len(r) == 25'
+  fi
   [[ ! -e $lock ]] || fail 'stopped PowerShell writer leaked a lock'
   echo 'ok - PowerShell process, receipt, fingerprint, ownership, rollback and write lock'
 fi

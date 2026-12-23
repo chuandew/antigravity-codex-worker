@@ -29,7 +29,12 @@ param(
     [Alias('SkipGitRepoCheck')]
     [switch]$SkipGitCheck,
 
-    [string[]]$Image = @()
+    [string[]]$Image = @(),
+
+    [Alias('Timeout')]
+    [int]$TimeoutSeconds = 0,
+
+    [string]$RosterFile = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -76,6 +81,18 @@ function Get-PhysicalPath([string]$Path, [int]$Depth = 0, [switch]$WorktreeRoot)
         return Get-PhysicalPath $target ($Depth + 1) -WorktreeRoot:$WorktreeRoot
     }
     return $physical
+}
+
+function Get-OutputPath([string]$Path) {
+    if ($Path.EndsWith('/') -or $Path.EndsWith('\')) { throw "Output path must name a file: $Path" }
+    $raw = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    $file = [IO.FileInfo]::new($raw)
+    if ([IO.Directory]::Exists($raw) -or
+        ($file.Attributes -ne -1 -and ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) -or
+        (Get-LinkTarget $file)) {
+        throw "Invalid output file: $Path"
+    }
+    return Get-PhysicalPath $raw
 }
 
 function Test-InWorktree([string]$Path) {
@@ -134,12 +151,14 @@ function Assert-UntrackedOutputs([string]$Dir) {
     $prefix = $root.TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
     $ignoreCase = $windows -or (Invoke-Git $Dir @('config', '--bool', 'core.ignorecase') -Probe).Output -eq 'true'
     if ($ignoreCase) { $script:pathComparison = [StringComparison]::OrdinalIgnoreCase }
-    foreach ($path in $MetaFile, $SummaryFile) {
+    foreach ($path in $MetaFile, $SummaryFile, $RosterFile) {
+        if (-not $path) { continue }
         if ($path.StartsWith($prefix, $pathComparison)) {
             $relative = $path.Substring($prefix.Length).Replace([IO.Path]::DirectorySeparatorChar, [char]'/')
             $pathspec = if ($ignoreCase) { ":(icase,literal)$relative" } else { ":(literal)$relative" }
             if (Invoke-Git $root @('ls-files', '--', $pathspec)) {
                 if ($path.Equals($MetaFile, $pathComparison)) { $script:metaReady = $false }
+                if ($path.Equals($RosterFile, $pathComparison)) { $script:RosterFile = '' }
                 throw "Output is tracked by Git: $path"
             }
         }
@@ -234,6 +253,134 @@ function Format-ReceiptJson($Meta) {
     return "{`n" + ($fields -join ",`n") + "`n}`n"
 }
 
+function Publish-TextFile([string]$Path, [string]$Text) {
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Path))
+    $tmp = "$Path.tmp.$PID"
+    $published = $false
+    $stream = [IO.File]::Open($tmp, [IO.FileMode]::CreateNew)
+    try {
+        try {
+            $bytes = $utf8NoBom.GetBytes($Text)
+            $stream.Write($bytes, 0, $bytes.Length)
+        } finally { $stream.Dispose() }
+        if ([IO.File].GetMethod('Move', [type[]]@([string], [string], [bool]))) {
+            [IO.File]::Move($tmp, $Path, $true)
+        } elseif ([IO.File]::Exists($Path)) {
+            [IO.File]::Replace($tmp, $Path, [NullString]::Value)
+        } else { [IO.File]::Move($tmp, $Path) }
+        $published = $true
+    } finally {
+        if (-not $published) { [IO.File]::Delete($tmp) }
+    }
+}
+
+function Update-RosterFile([string]$Status, [string]$Summary = '-', [string]$Reason = '',
+                           [int]$DurationSec = 0, $Dirty = $gitDirtyBefore) {
+    if (-not $RosterFile) { return }
+    $rosterKey = if ($windows -or $mac) { $RosterFile.ToUpperInvariant() } else { $RosterFile }
+    $name = "codex-worker-roster-$(Get-StringSha256 $rosterKey)"
+    if ($windows) { $name = "Global\$name" }
+    $held = $false
+    $lock = [Threading.Mutex]::new($false, $name)
+    try {
+        try { $held = $lock.WaitOne(10000) } catch [Threading.AbandonedMutexException] { $held = $true }
+        if (-not $held) { throw "Timed out waiting for roster lock: $RosterFile" }
+        if (-not (Get-OutputPath $RosterFile).Equals($RosterFile, $pathComparison)) {
+            throw "Roster path changed: $RosterFile"
+        }
+
+        $baseName = [IO.Path]::GetFileName($MetaFile)
+        $taskKey = $baseName -creplace '[-.]meta\.json\z', ''
+        if (-not $taskKey) { $taskKey = $baseName }
+        $branch = if ($activeWorktreeBranch) { $activeWorktreeBranch } else { '-' }
+        if (-not $Reason) { $Reason = '-' }
+        if ($null -eq $Dirty) { $Dirty = '-' }
+        $updated = [DateTimeOffset]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
+        $fields = @($taskKey, $branch, $Status, $Summary, $Reason, $DurationSec, $Dirty, $updated, $MetaFile) -replace '[\t\r\n]', ' '
+        $row = $fields -join "`t"
+        $header = "task`tbranch`tstatus`tsummary_status`tfailure_reason`tduration_sec`tgit_dirty_after`tupdated_at`tmeta_file"
+        $content = [Text.StringBuilder]::new()
+        [void]$content.Append($header).Append("`n")
+        $replaced = $false
+        if ([IO.File]::Exists($RosterFile)) {
+            foreach ($line in [IO.File]::ReadAllLines($RosterFile, $utf8NoBom)) {
+                if ($line.Equals($header)) { continue }
+                $columns = $line.Split([char]9)
+                if ($columns.Length -ge 9 -and $columns[8].Equals($fields[8])) {
+                    if ($replaced) { continue }
+                    $line = $row
+                    $replaced = $true
+                }
+                [void]$content.Append($line).Append("`n")
+            }
+        }
+        if (-not $replaced) { [void]$content.Append($row).Append("`n") }
+        Publish-TextFile $RosterFile $content.ToString()
+    } finally {
+        if ($held) { $lock.ReleaseMutex() }
+        $lock.Dispose()
+    }
+}
+
+function Get-FailureReason {
+    switch ($runStatus) {
+        'completed' { return '' }
+        'completed_no_summary' { return 'none_summary' }
+        'timed_out' { return 'timeout' }
+        'interrupted' { return 'interrupted' }
+    }
+    if (-not $codexStarted) {
+        if ($exitCode -eq 127) { return 'codex_not_found' }
+        return 'setup_error'
+    }
+    $stderr = $stderrTail.ToString()
+    if ($stderr -match '(^|[^0-9])429([^0-9]|$)|rate[\s_-]*limit|too many requests|quota exceeded|insufficient_quota') { return 'rate_limited' }
+    if ($stderr -match 'daybreak|usage policy|safety filter|content_policy|policy violation|flagged by safety') { return 'daybreak_blocked' }
+    if ($stderr -match '(^|[^0-9])401([^0-9]|$)|unauthorized|invalid[\s_-]*api[\s_-]*key|authentication failed|not logged in|token expired') { return 'auth_error' }
+    if ($stderr -match 'bwrap|bubblewrap|landlock|seccomp|operation not permitted.*sandbox|sandbox.*failed') { return 'sandbox_error' }
+    if ($stderr -match 'econnrefused|econnreset|etimedout|connection refused|network error|tls handshake|502 bad gateway|503 service unavailable|504 gateway') { return 'network_error' }
+    return 'nonzero_exit'
+}
+
+function Drain-Stderr([switch]$Final) {
+    # Only the launcher touches the tail. Fixed-size reads also stream unterminated lines.
+    # Bound each turn for timeout checks, and the final wait for inherited pipe handles.
+    $budgetMs = if ($Final) { 500 } else { 50 }
+    $deadline = $runTimer.ElapsedMilliseconds + $budgetMs
+    while ($null -ne $errTask) {
+        $remainingMs = $deadline - $runTimer.ElapsedMilliseconds
+        if ($remainingMs -le 0) { break }
+        if (-not $errTask.IsCompleted -and (-not $Final -or -not $errTask.Wait([int]$remainingMs))) { break }
+        $count = $errTask.GetAwaiter().GetResult()
+        $script:errTask = $null
+        if ($count -eq 0) { break }
+        [Console]::Error.Write($errBuffer, 0, $count)
+        [void]$stderrTail.Append($errBuffer, 0, $count)
+        if ($stderrTail.Length -gt 65536) { [void]$stderrTail.Remove(0, $stderrTail.Length - 65536) }
+        $script:errTask = $errReader.ReadAsync($errBuffer, 0, $errBuffer.Length)
+    }
+}
+
+function Stop-CodexProcess([Diagnostics.Process]$Process) {
+    if ($Process.HasExited) { return }
+    try {
+        if ($Process.GetType().GetMethod('Kill', [type[]]@([bool]))) { $Process.Kill($true) }
+        else {
+            if ($windows) {
+                $killInfo = [Diagnostics.ProcessStartInfo]::new([IO.Path]::Combine($env:SystemRoot, 'System32', 'taskkill.exe'), "/T /F /PID $($Process.Id)")
+                $killInfo.UseShellExecute = $false
+                $killInfo.CreateNoWindow = $true
+                $killer = [Diagnostics.Process]::Start($killInfo)
+                try { [void]$killer.WaitForExit(5000) } finally { $killer.Dispose() }
+            }
+            if (-not $Process.HasExited) { $Process.Kill() }
+        }
+    } catch {
+        if (-not $Process.HasExited) { throw }
+    }
+    if (-not $Process.WaitForExit(5000)) { throw "Process $($Process.Id) did not terminate" }
+}
+
 function Assert-Base([string]$Dir, [string]$Ref) {
     if ($baseRefExplicit) {
         $base = Invoke-Git $SourceWorkDir @('rev-parse', '--verify', '--end-of-options', "${BaseRef}^{commit}")
@@ -283,6 +430,12 @@ $mutexHeld = $false
 $mutex = $null
 $writeLock = $null
 $proc = $null
+$timedOut = $false
+$inputStream = $null
+$errReader = $null
+$errTask = $null
+$errBuffer = [char[]]::new(4096)
+$stderrTail = [Text.StringBuilder]::new()
 $metaReady = $false
 $startedUtc = [DateTimeOffset]::UtcNow
 $gitHeadBefore = ''
@@ -291,6 +444,7 @@ $gitFpBefore = $null
 $exitCode = 130
 $runStatus = 'interrupted'
 try {
+    if ($TimeoutSeconds -lt 0) { throw "Invalid timeout: $TimeoutSeconds" }
     if ($Sandbox -cnotin 'read-only', 'workspace-write', 'danger-full-access') { throw "Invalid sandbox: $Sandbox" }
     if ($ReasoningEffort -cnotin '', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra') { throw "Invalid reasoning effort: $ReasoningEffort" }
     if ($WorktreeDir -and $SkipGitCheck) { throw '-WorktreeDir conflicts with -SkipGitCheck' }
@@ -310,14 +464,9 @@ try {
     if (-not $MetaFile) {
         $MetaFile = if ($SummaryFile.EndsWith('-summary.md')) { $SummaryFile.Substring(0, $SummaryFile.Length - 11) + '-meta.json' } else { "$SummaryFile.meta.json" }
     }
-    $SummaryFile, $MetaFile = foreach ($path in $SummaryFile, $MetaFile) {
-        if ($path.EndsWith('/') -or $path.EndsWith('\')) { throw "Output path must name a file: $path" }
-        $raw = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path)
-        if ([IO.Directory]::Exists($raw) -or (Get-LinkTarget ([IO.FileInfo]::new($raw)))) {
-            throw "Invalid output file: $path"
-        }
-        Get-PhysicalPath $raw
-    }
+    $SummaryFile = Get-OutputPath $SummaryFile
+    $MetaFile = Get-OutputPath $MetaFile
+    if ($RosterFile) { $RosterFile = Get-OutputPath $RosterFile }
     $gitCommonDir = $null
     if (-not $SkipGitCheck -and (Test-Repo $SourceWorkDir)) {
         $gitCommonDir = Get-GitDirectory $SourceWorkDir '--git-common-dir'
@@ -327,12 +476,17 @@ try {
         if (-not $gitCommonDir) { throw '-WorktreeDir requires a Git repository' }
         $WorktreeDir = Get-PhysicalPath $WorktreeDir -WorktreeRoot
         if (Test-Repo $WorktreeDir) { Assert-UntrackedOutputs $WorktreeDir }
-        foreach ($path in $MetaFile, $SummaryFile) {
+        foreach ($path in $MetaFile, $SummaryFile, $RosterFile) {
+            if (-not $path) { continue }
             if (Test-InWorktree $path) { throw "Output is inside the worktree: $path" }
         }
     }
     if ($SummaryFile.Equals($SpecFile, $pathComparison) -or $MetaFile.Equals($SpecFile, $pathComparison) -or $MetaFile.Equals($SummaryFile, $pathComparison)) {
         throw 'Spec, summary and meta must be distinct files'
+    }
+    if ($RosterFile -and ($RosterFile.Equals($SpecFile, $pathComparison) -or
+        $RosterFile.Equals($SummaryFile, $pathComparison) -or $RosterFile.Equals($MetaFile, $pathComparison))) {
+        throw 'Roster must be distinct from spec, summary and meta files'
     }
     if ([IO.File]::Exists($MetaFile)) { [IO.File]::Delete($MetaFile) }
     $metaReady = $true
@@ -397,10 +551,16 @@ try {
             $activeWorktreeBranch = $WorktreeBranch
         }
         $ExecWorkDir = $WorktreeDir
-        foreach ($path in $MetaFile, $SummaryFile) {
-            if (-not (Get-PhysicalPath $path).Equals($path, $pathComparison)) {
+        foreach ($path in $MetaFile, $SummaryFile, $RosterFile) {
+            if (-not $path) { continue }
+            try {
+                if (-not (Get-OutputPath $path).Equals($path, $pathComparison)) {
+                    throw "Checkout changed output path: $path"
+                }
+            } catch {
                 if ($path.Equals($MetaFile, $pathComparison)) { $metaReady = $false }
-                throw "Checkout changed output path: $path"
+                if ($path.Equals($RosterFile, $pathComparison)) { $RosterFile = '' }
+                throw
             }
         }
         Assert-UntrackedOutputs $ExecWorkDir
@@ -439,6 +599,8 @@ try {
     $info.WorkingDirectory = $ExecWorkDir
     $info.UseShellExecute = $false
     $info.RedirectStandardInput = $true
+    $info.RedirectStandardError = $true
+    $info.StandardErrorEncoding = $utf8NoBom
     if ($info.PSObject.Properties['StandardInputEncoding']) { $info.StandardInputEncoding = $utf8NoBom }
     $info.FileName = $codexExe
     $info.Arguments = Join-NativeArguments $codexArgs
@@ -490,42 +652,69 @@ try {
     $bytes = $utf8NoBom.GetBytes($stdinContent)
     Write-Host "[CODEX-WORKER] Starting $codexExe in $ExecWorkDir ($Sandbox)"
     $proc = [Diagnostics.Process]::Start($info)
+    $runTimer = [Diagnostics.Stopwatch]::StartNew()
     $codexPid = $proc.Id
     $codexStarted = $true
-    $exitCode = 130
+    $errReader = $proc.StandardError
+    $errTask = $errReader.ReadAsync($errBuffer, 0, $errBuffer.Length)
+    try { Update-RosterFile 'running' }
+    catch { [Console]::Error.WriteLine("[CODEX-WORKER] Warning: cannot update roster $RosterFile ($($_.Exception.Message))") }
+
     $inputStream = $proc.StandardInput.BaseStream
     $write = $inputStream.WriteAsync($bytes, 0, $bytes.Length)
-    while (-not $write.IsCompleted) { Start-Sleep -Milliseconds 50 }
-    $write.GetAwaiter().GetResult()
-    $inputStream.Close()
-    while (-not $proc.WaitForExit(200)) { }
-    $exitCode = $proc.ExitCode
-    $runStatus = if ($exitCode -ne 0) { 'failed' } elseif ((Get-SummaryStatus $SummaryFile) -eq 'NONE') { 'completed_no_summary' } else { 'completed' }
+    # Pump stderr during both stdin delivery and execution. Either pipe can fill first.
+    while (-not $proc.HasExited) {
+        Drain-Stderr
+        if ($TimeoutSeconds -gt 0 -and $runTimer.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
+            $timedOut = $true
+            Stop-CodexProcess $proc
+            break
+        }
+        if ($write -and $write.IsCompleted) {
+            $write.GetAwaiter().GetResult()
+            $inputStream.Close()
+            $inputStream = $null
+            $write = $null
+        }
+        $pollMs = if ($write) { 50 } else { 200 }
+        if ($errTask) { [void]$errTask.Wait($pollMs) }
+        else { [void]$proc.WaitForExit($pollMs) }
+    }
+    if (-not $timedOut) {
+        $exitCode = $proc.ExitCode
+        $runStatus = if ($exitCode -ne 0) { 'failed' } elseif ((Get-SummaryStatus $SummaryFile) -eq 'NONE') { 'completed_no_summary' } else { 'completed' }
+    }
+} catch [System.Management.Automation.PipelineStoppedException] {
+    $runStatus = 'interrupted'
+    $exitCode = 130
 } catch {
     [Console]::Error.WriteLine("[CODEX-WORKER] $($_.Exception.Message)")
     $runStatus = 'failed'
-    if ($codexStarted) {
-        if (-not $proc.HasExited) { [void]$proc.WaitForExit(1000) }
+    if ($codexStarted -and -not $timedOut) {
+        # A broken stdin pipe can precede the child's diagnostic and real exit code.
+        $deadline = $runTimer.ElapsedMilliseconds + 1000
+        while (-not $proc.HasExited -and $runTimer.ElapsedMilliseconds -lt $deadline) {
+            if ($errTask -and -not $errTask.IsFaulted) { try { Drain-Stderr } catch { } }
+            [void]$proc.WaitForExit(20)
+        }
         $exitCode = if ($proc.HasExited -and $proc.ExitCode -ne 0) { $proc.ExitCode } else { 1 }
     } elseif ($exitCode -ne 127) { $exitCode = 2 }
 } finally {
     try {
+        if ($timedOut) {
+            $exitCode = 124
+            $runStatus = 'timed_out'
+        }
         if ($proc) {
-            if (-not $proc.HasExited) {
-                if ($proc.GetType().GetMethod('Kill', [type[]]@([bool]))) { $proc.Kill($true) }
-                else {
-                    if ($windows) {
-                        $killInfo = [Diagnostics.ProcessStartInfo]::new([IO.Path]::Combine($env:SystemRoot, 'System32', 'taskkill.exe'), "/T /F /PID $($proc.Id)")
-                        $killInfo.UseShellExecute = $false
-                        $killInfo.CreateNoWindow = $true
-                        $killer = [Diagnostics.Process]::Start($killInfo)
-                        try { [void]$killer.WaitForExit(5000) } finally { $killer.Dispose() }
-                    }
-                    if (-not $proc.HasExited) { $proc.Kill() }
-                }
-                if (-not $proc.WaitForExit(5000)) { throw "Process $codexPid did not terminate" }
+            try { Stop-CodexProcess $proc }
+            catch { [Console]::Error.WriteLine("[CODEX-WORKER] Process cleanup failed: $($_.Exception.Message)") }
+            try { Drain-Stderr -Final }
+            catch { [Console]::Error.WriteLine("[CODEX-WORKER] Stderr capture failed: $($_.Exception.Message)") }
+            finally {
+                if ($errReader) { $errReader.Dispose() }
+                if ($inputStream) { $inputStream.Dispose() }
+                $proc.Dispose()
             }
-            $proc.Dispose()
         }
         if (-not $codexStarted) {
             if ($writeLock) { $writeLock.Dispose(); $writeLock = $null }
@@ -553,9 +742,12 @@ try {
                 $gitDirtyAfter = Get-GitDirtyCount $ExecWorkDir
                 $gitFpAfter = Get-GitStateFingerprint $ExecWorkDir $gitHeadAfter
             }
+            $failureReason = Get-FailureReason
             $meta = [ordered]@{
                 status = $runStatus
                 exit_code = $exitCode
+                timeout_sec = $TimeoutSeconds
+                failure_reason = $failureReason
                 launcher_pid = $PID
                 codex_pid = $codexPid
                 started_at = $startedUtc.ToString("yyyy-MM-ddTHH:mm:ssZ")
@@ -580,18 +772,14 @@ try {
                 git_head_after = $gitHeadAfter
                 git_state_changed = if ($gitFpBefore -and $gitFpAfter) { $gitFpBefore -cne $gitFpAfter } else { $null }
             }
-            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($MetaFile))
-            $tmp = "$MetaFile.tmp.$PID"
-            $stream = [IO.File]::Open($tmp, [IO.FileMode]::CreateNew)
-            try {
-                $bytes = $utf8NoBom.GetBytes((Format-ReceiptJson $meta))
-                $stream.Write($bytes, 0, $bytes.Length)
-            } finally { $stream.Dispose() }
-            if ([IO.File].GetMethod('Move', [type[]]@([string], [string], [bool]))) {
-                [IO.File]::Move($tmp, $MetaFile, $true)
-            } elseif ([IO.File]::Exists($MetaFile)) {
-                [IO.File]::Replace($tmp, $MetaFile, [NullString]::Value)
-            } else { [IO.File]::Move($tmp, $MetaFile) }
+            Publish-TextFile $MetaFile (Format-ReceiptJson $meta)
+            # Setup failures can still hold the repository mutex. Never nest it with the roster mutex.
+            if ($mutexHeld) {
+                $mutex.ReleaseMutex()
+                $mutexHeld = $false
+            }
+            try { Update-RosterFile $runStatus $summaryStatus $failureReason $meta.duration_sec $gitDirtyAfter }
+            catch { [Console]::Error.WriteLine("[CODEX-WORKER] Warning: cannot update roster $RosterFile ($($_.Exception.Message))") }
         }
     } finally {
         if ($writeLock) { $writeLock.Dispose() }

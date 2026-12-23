@@ -6,6 +6,8 @@ set -euo pipefail
 SPEC_FILE=""
 SUMMARY_FILE=""
 META_FILE=""
+TIMEOUT_SEC=0
+ROSTER_FILE=""
 WORK_DIR="$(pwd -P)"
 WORKTREE_DIR=""
 WORKTREE_BRANCH=""
@@ -28,6 +30,8 @@ Usage: run-codex.sh --spec-file FILE --summary-file FILE [options]
 
   --work-dir DIR          Source directory (default: current directory)
   --meta-file FILE        JSON receipt (default: derived from summary file)
+  --timeout SECONDS       Stop Codex after SECONDS (alias: --timeout-sec, default: 0 disables)
+  --roster-file FILE      Upsert running and final status in a shared TSV
   --worktree-dir DIR      Create or reuse an isolated Git worktree
   --worktree-branch NAME  Branch for the worktree (required for creation)
   --base-ref REF          Base for a new branch (default: HEAD)
@@ -43,7 +47,7 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --spec-file|--summary-file|--meta-file|--work-dir|--cwd|--workdir|--cd|\
+    --spec-file|--summary-file|--meta-file|--timeout|--timeout-sec|--roster-file|--work-dir|--cwd|--workdir|--cd|\
     --worktree-dir|--worktree-branch|--base-ref|--sandbox|--model|--reasoning-effort|--image)
       [[ $# -ge 2 ]] || die "Missing value for $1" ;;
   esac
@@ -52,6 +56,8 @@ while [[ $# -gt 0 ]]; do
     --spec-file)        SPEC_FILE="$2"; shift 2 ;;
     --summary-file)     SUMMARY_FILE="$2"; shift 2 ;;
     --meta-file)        META_FILE="$2"; shift 2 ;;
+    --timeout|--timeout-sec) TIMEOUT_SEC="$2"; shift 2 ;;
+    --roster-file)      ROSTER_FILE="$2"; shift 2 ;;
     --work-dir|--cwd|--workdir|--cd)
                         WORK_DIR="$2"; shift 2 ;;
     --worktree-dir)     WORKTREE_DIR="$2"; shift 2 ;;
@@ -73,6 +79,10 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ -n "$SPEC_FILE" && -n "$SUMMARY_FILE" ]] || die "--spec-file and --summary-file are required"
+[[ $TIMEOUT_SEC =~ ^[0-9]+$ ]] || die "Invalid timeout: $TIMEOUT_SEC"
+# Leading zeroes are invalid in JSON and select octal in Bash arithmetic.
+TIMEOUT_SEC=${TIMEOUT_SEC#"${TIMEOUT_SEC%%[!0]*}"}
+TIMEOUT_SEC=${TIMEOUT_SEC:-0}
 case "$SANDBOX" in read-only|workspace-write|danger-full-access) ;; *) die "Invalid sandbox: $SANDBOX" ;; esac
 case "$REASONING_EFFORT" in ''|minimal|low|medium|high|xhigh|max|ultra) ;; *) die "Invalid reasoning effort: $REASONING_EFFORT" ;; esac
 [[ -z "$WORKTREE_DIR" || $SKIP_GIT_CHECK == 0 ]] || die "--worktree-dir conflicts with --skip-git-check"
@@ -111,10 +121,18 @@ if [[ -z "$META_FILE" ]]; then
     *) META_FILE="$SUMMARY_FILE.meta.json" ;;
   esac
 fi
-[[ $SUMMARY_FILE != */ && $META_FILE != */ ]] || die "Output path must name a file"
+[[ $SUMMARY_FILE != */ && $META_FILE != */ && $ROSTER_FILE != */ ]] || die "Output path must name a file"
 SUMMARY_FILE=$(canonicalize_path "$SUMMARY_FILE")
 META_FILE=$(canonicalize_path "$META_FILE")
-for path in "$SUMMARY_FILE" "$META_FILE"; do
+OUTPUT_FILES=("$META_FILE" "$SUMMARY_FILE")
+if [[ -n $ROSTER_FILE ]]; then
+  ROSTER_FILE=$(canonicalize_path "$ROSTER_FILE")
+  for path in "$SPEC_FILE" "${OUTPUT_FILES[@]}"; do
+    [[ $ROSTER_FILE != "$path" && ! $ROSTER_FILE -ef $path ]] || die "Roster conflicts with: $path"
+  done
+  OUTPUT_FILES+=("$ROSTER_FILE")
+fi
+for path in "${OUTPUT_FILES[@]}"; do
   [[ ! -L "$path" && ( ! -e "$path" || -f "$path" ) ]] || die "Invalid output file: $path"
 done
 [[ $SUMMARY_FILE != "$SPEC_FILE" && ! $SUMMARY_FILE -ef $SPEC_FILE &&
@@ -137,11 +155,12 @@ check_outputs() {
   local dir=$1 root path tracked magic=literal
   if [[ $(git -C "$dir" config --bool core.ignorecase) == true ]]; then magic=icase,literal; fi
   root=$(git -C "$dir" rev-parse --show-toplevel) || die "Cannot resolve repository: $dir"
-  for path in "$META_FILE" "$SUMMARY_FILE"; do
+  for path in "${OUTPUT_FILES[@]}"; do
     [[ $path == "$root/"* ]] || continue
     tracked=$(git -C "$root" ls-files -- ":($magic)${path#"$root/"}") || die "Cannot check tracked path: $path"
     if [[ -n $tracked ]]; then
       [[ $path != "$META_FILE" ]] || META_READY=0
+      [[ $path != "$ROSTER_FILE" ]] || ROSTER_FILE=""
       die "Output is tracked by Git: $path"
     fi
   done
@@ -158,7 +177,7 @@ if [[ -n "$WORKTREE_DIR" ]]; then
   WORKTREE_DIR=$(canonicalize_path "$WORKTREE_DIR")
   WORKTREE_MODE=true
   GIT_IGNORECASE=$(git -C "$SOURCE_WORK_DIR" config --bool core.ignorecase || true)
-  for path in "$SUMMARY_FILE" "$META_FILE"; do
+  for path in "${OUTPUT_FILES[@]}"; do
     if in_worktree "$path"; then die "Output is inside the worktree: $path"; fi
   done
   if [[ $(git -C "$WORKTREE_DIR" rev-parse --is-inside-work-tree 2>/dev/null) == true ]]; then
@@ -236,7 +255,7 @@ detect_summary_status() {
   # Use alternation for UTF-8 markers on Bash 3.2. Backticks are Markdown delimiters.
   # shellcheck disable=SC2016
   local line token n=0 regex='^([[:space:]]*(-|•|✓|✔)[[:space:]]+)?[[:space:]#*_`]*STATUS[*_`]*:[[:space:]*_`]*(DONE|BLOCKED)($|[^[:alnum:]])'
-  [[ -s "$1" ]] || { printf NONE; return; }
+  [[ -s "$1" ]] || { printf NONE; return 0; }
   shopt -s nocasematch
   while (( n < 15 )) && { IFS= read -r line || [[ -n $line ]]; }; do
     n=$((n + 1))
@@ -244,7 +263,7 @@ detect_summary_status() {
     if [[ $line =~ $regex ]]; then
       token=${BASH_REMATCH[3]}
       printf '%s' "$token" | tr '[:lower:]' '[:upper:]'
-      return
+      return 0
     fi
   done < "$1"
   printf UNKNOWN
@@ -256,6 +275,13 @@ BRANCH_CREATED=false
 ACTIVE_WORKTREE_BRANCH=""
 SETUP_LOCK_DIR=""
 WRITE_LOCK_DIR=""
+ROSTER_LOCK_DIR=""
+FAILURE_REASON=""
+STDERR_DIR=""
+STDERR_FIFO=""
+STDERR_TMP=""
+TEE_PID=0
+TIMED_OUT=0
 SPEC_STDIN_TMP=""
 META_READY=0
 CODEX_STARTED=0
@@ -341,7 +367,8 @@ old_lockdir() {
 
 acquire_lockdir() {
   local lock=$1 timeout=$2 owner current reclaimed reaper=$1.reaping deadline=$((SECONDS + $2))
-  local marker markers
+  local marker markers stop_at=${3:-0}
+  if (( stop_at > 0 && stop_at < deadline )); then deadline=$stop_at; fi
   while :; do
     DEFER_SIGNAL=1
     if [[ -d $reaper ]] && old_lockdir "$reaper"; then
@@ -353,9 +380,14 @@ acquire_lockdir() {
       rmdir "$reaper" 2>/dev/null || true
     fi
     if [[ ! -d $reaper ]] && mkdir "$lock" 2>/dev/null; then
-      (set -C; printf '%s\n' "$$" > "$lock/pid") || die "Cannot record lock owner: $lock"
+      if ! (set -C; printf '%s\n' "$$" > "$lock/pid"); then
+        rmdir "$lock" 2>/dev/null || true
+        finish_critical_section
+        echo "[CODEX-WORKER] Cannot record lock owner: $lock" >&2
+        return 1
+      fi
       finish_critical_section
-      return
+      return 0
     fi
     reclaimed=false
     owner=''
@@ -377,9 +409,83 @@ acquire_lockdir() {
     fi
     finish_critical_section
     [[ $reclaimed == false ]] || continue
-    [[ $timeout -gt 0 && $SECONDS -lt $deadline ]] || die "Worker lock busy or unavailable: $lock"
+    if (( timeout == 0 || SECONDS >= deadline )); then
+      echo "[CODEX-WORKER] Worker lock busy or unavailable: $lock" >&2
+      return 1
+    fi
     sleep 0.1
   done
+}
+
+upsert_roster() {
+  [[ -n $ROSTER_FILE ]] || return 0
+  local state=$1 summary=$2 reason=$3 duration=$4 dirty=$5 updated=$6
+  local task key row input=/dev/null tmp="${ROSTER_FILE}.tmp.$$" rc=0 stop_at=0
+  key=${META_FILE//[$'\t\r\n']/ }
+  task=${key##*/}
+  case "$task" in
+    *-meta.json|*.meta.json) task=${task%?meta.json} ;;
+  esac
+  [[ $dirty != null ]] || dirty=-
+  printf -v row '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s' \
+    "${task:-${key##*/}}" "${ACTIVE_WORKTREE_BRANCH:--}" "$state" "$summary" "${reason:--}" "$duration" "$dirty" "$updated" "$key"
+
+  mkdir -p "$(dirname "$ROSTER_FILE")" || return 1
+  # Contention on the running update must not postpone Codex termination.
+  if [[ $state == running ]]; then stop_at=$timeout_deadline; fi
+  ROSTER_LOCK_DIR="${ROSTER_FILE}.lock"
+  if ! acquire_lockdir "$ROSTER_LOCK_DIR" 10 "$stop_at"; then
+    ROSTER_LOCK_DIR=""
+    return 1
+  fi
+  DEFER_SIGNAL=1
+  if [[ -L $ROSTER_FILE || ( -e $ROSTER_FILE && ! -f $ROSTER_FILE ) || -e $tmp || -L $tmp ]]; then
+    rc=1
+  else
+    [[ ! -f $ROSTER_FILE ]] || input=$ROSTER_FILE
+    # -v interprets backslash escapes. Preserve literal paths and row contents.
+    if ! (set -C; ROSTER_ROW="$row" awk -v key="${key//\\/\\\\}" '
+      BEGIN {
+        FS="\t"
+        print "task\tbranch\tstatus\tsummary_status\tfailure_reason\tduration_sec\tgit_dirty_after\tupdated_at\tmeta_file"
+      }
+      NR == 1 { next }
+      $9 != key { print; next }
+      !found { print ENVIRON["ROSTER_ROW"]; found=1 }
+      END { if (!found) print ENVIRON["ROSTER_ROW"] }
+    ' "$input" > "$tmp") || ! mv -f "$tmp" "$ROSTER_FILE"; then
+      rm -f "$tmp"
+      rc=1
+    fi
+  fi
+  release_lockdir "$ROSTER_LOCK_DIR"
+  ROSTER_LOCK_DIR=""
+  finish_critical_section
+  return "$rc"
+}
+
+classify_failure_reason() {
+  case "$RUN_STATUS" in
+    completed) FAILURE_REASON="" ;;
+    completed_no_summary) FAILURE_REASON=none_summary ;;
+    timed_out) FAILURE_REASON=timeout ;;
+    interrupted) FAILURE_REASON=interrupted ;;
+    failed)
+      if (( ! CODEX_STARTED )); then
+        if (( EXIT_CODE == 127 )); then FAILURE_REASON=codex_not_found
+        else FAILURE_REASON=setup_error; fi
+      elif grep -Eiq '(^|[^0-9])429([^0-9]|$)|rate[[:space:]_-]*limit|too many requests|quota exceeded|insufficient_quota' "$STDERR_TMP"; then
+        FAILURE_REASON=rate_limited
+      elif grep -Eiq 'daybreak|usage policy|safety filter|content_policy|policy violation|flagged by safety' "$STDERR_TMP"; then
+        FAILURE_REASON=daybreak_blocked
+      elif grep -Eiq '(^|[^0-9])401([^0-9]|$)|unauthorized|invalid[[:space:]_-]*api[[:space:]_-]*key|authentication failed|not logged in|token expired' "$STDERR_TMP"; then
+        FAILURE_REASON=auth_error
+      elif grep -Eiq 'bwrap|bubblewrap|landlock|seccomp|operation not permitted.*sandbox|sandbox.*failed' "$STDERR_TMP"; then
+        FAILURE_REASON=sandbox_error
+      elif grep -Eiq 'econnrefused|econnreset|etimedout|connection refused|network error|tls handshake|502 bad gateway|503 service unavailable|504 gateway' "$STDERR_TMP"; then
+        FAILURE_REASON=network_error
+      else FAILURE_REASON=nonzero_exit; fi ;;
+  esac
 }
 
 json_escape() {
@@ -398,8 +504,9 @@ json_escape() {
 }
 
 write_meta() {
-  local finished_at end_epoch duration_sec summary_present summary_status git_state_changed resume_json
-  local git_dirty_after=null git_fp_after='' git_head_after=''
+  # on_exit owns the final values shared with the roster.
+  local end_epoch summary_present git_state_changed resume_json
+  local git_fp_after='' git_head_after=''
   finished_at="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
   end_epoch="$(date +%s)"
   duration_sec=$(( end_epoch - START_EPOCH ))
@@ -439,6 +546,8 @@ write_meta() {
 {
   "status": "$(json_escape "$RUN_STATUS")",
   "exit_code": ${EXIT_CODE},
+  "timeout_sec": ${TIMEOUT_SEC},
+  "failure_reason": "$(json_escape "$FAILURE_REASON")",
   "launcher_pid": $$,
   "codex_pid": ${CODEX_RECEIPT_PID},
   "started_at": "$(json_escape "$STARTED_AT")",
@@ -472,9 +581,23 @@ EOF
 
 on_exit() {
   local EXIT_CODE=$?
+  local finished_at duration_sec summary_status git_dirty_after=null
   trap - EXIT
   trap '' INT TERM
+  # The terminal roster lock also ends a critical section. Never replay the signal.
+  PENDING_SIGNAL=0
   set +e
+  release_lockdir "$ROSTER_LOCK_DIR"
+  ROSTER_LOCK_DIR=""
+  if (( TEE_PID > 0 )); then
+    kill "$TEE_PID" 2>/dev/null || true
+    wait "$TEE_PID" 2>/dev/null || true
+  fi
+  classify_failure_reason
+  if [[ -n $STDERR_DIR ]]; then
+    rm -f "$STDERR_FIFO" "$STDERR_TMP"
+    rmdir "$STDERR_DIR"
+  fi
   [[ -z $SPEC_STDIN_TMP ]] || rm -f "$SPEC_STDIN_TMP"
   if [[ $CODEX_STARTED == 0 && $EXIT_CODE != 0 ]]; then
     if [[ $WORKTREE_MODE == true ]] && in_worktree "$META_FILE"; then META_READY=0; fi
@@ -487,6 +610,8 @@ on_exit() {
     if ! mkdir -p "$(dirname "$META_FILE")" || ! write_meta; then
       echo "[CODEX-WORKER] Cannot publish receipt: $META_FILE" >&2
       (( EXIT_CODE != 0 )) || EXIT_CODE=1
+    elif ! upsert_roster "$RUN_STATUS" "$summary_status" "$FAILURE_REASON" "$duration_sec" "$git_dirty_after" "$finished_at"; then
+      echo "[CODEX-WORKER] Warning: cannot update roster: $ROSTER_FILE" >&2
     fi
   fi
   release_lockdir "$WRITE_LOCK_DIR"
@@ -494,11 +619,8 @@ on_exit() {
   exit "$EXIT_CODE"
 }
 
-on_signal() {
-  local rc=$1 target i
-  if [[ $DEFER_SIGNAL == 1 ]]; then PENDING_SIGNAL=$rc; return 0; fi
-  trap '' INT TERM
-  RUN_STATUS=interrupted
+terminate_codex_group() {
+  local target i
   if (( CODEX_PID > 0 )); then
     target=$CODEX_PID
     [[ $CODEX_PGID_IS_PID == 0 ]] || target=-$CODEX_PID
@@ -509,8 +631,16 @@ on_signal() {
     done
     if kill -0 -- "$target" 2>/dev/null; then kill -KILL -- "$target" 2>/dev/null || true; fi
     if kill -0 "$CODEX_PID" 2>/dev/null; then kill -KILL "$CODEX_PID" 2>/dev/null || true; fi
-    wait "$CODEX_PID" 2>/dev/null || true
   fi
+}
+
+on_signal() {
+  local rc=$1
+  if [[ $DEFER_SIGNAL == 1 ]]; then PENDING_SIGNAL=$rc; return 0; fi
+  trap '' INT TERM
+  RUN_STATUS=interrupted
+  terminate_codex_group
+  if (( CODEX_PID > 0 )); then wait "$CODEX_PID" 2>/dev/null || true; fi
   exit "$rc"
 }
 
@@ -541,7 +671,7 @@ verify_base() {
 
 if [[ -n $GIT_COMMON_DIR ]]; then
   SETUP_LOCK_DIR="$GIT_COMMON_DIR/codex-worker-setup.lock"
-  acquire_lockdir "$SETUP_LOCK_DIR" 20
+  acquire_lockdir "$SETUP_LOCK_DIR" 20 || exit 2
 fi
 if [[ $WORKTREE_MODE == true ]]; then
   [[ ! $WORKTREE_DIR -ef $SOURCE_WORK_DIR ]] || die "Worktree is the source directory"
@@ -586,9 +716,10 @@ if [[ $WORKTREE_MODE == true ]]; then
     finish_critical_section
   fi
   EXEC_WORK_DIR=$WORKTREE_DIR
-  for path in "$META_FILE" "$SUMMARY_FILE"; do
-    if [[ -L $path || $(canonicalize_path "$path") != "$path" ]]; then
+  for path in "${OUTPUT_FILES[@]}"; do
+    if in_worktree "$path" || [[ -L $path || $(canonicalize_path "$path") != "$path" ]]; then
       [[ $path != "$META_FILE" ]] || META_READY=0
+      [[ $path != "$ROSTER_FILE" ]] || ROSTER_FILE=""
       die "Checkout changed output path: $path"
     fi
   done
@@ -604,7 +735,7 @@ if [[ -n $GIT_COMMON_DIR ]]; then
   if [[ $SANDBOX != read-only ]]; then
     EXEC_GIT_DIR=$(git_dir_path "$EXEC_WORK_DIR" --git-dir) || die "Cannot resolve worktree git directory"
     WRITE_LOCK_DIR="$EXEC_GIT_DIR/codex-worker-write.lock"
-    acquire_lockdir "$WRITE_LOCK_DIR" 0
+    acquire_lockdir "$WRITE_LOCK_DIR" 0 || exit 2
   fi
   DEFER_SIGNAL=1
   release_lockdir "$SETUP_LOCK_DIR"
@@ -706,24 +837,57 @@ fi
 
 set +m
 DEFER_SIGNAL=1
+STDERR_DIR=$(mktemp -d "${TMPDIR:-/tmp}/codex-worker-stderr.XXXXXX")
+STDERR_TMP="$STDERR_DIR/stderr"
+STDERR_FIFO="$STDERR_TMP.fifo"
+mkfifo "$STDERR_FIFO"
+tee "$STDERR_TMP" < "$STDERR_FIFO" >&2 &
+TEE_PID=$!
+codex_command=("$CODEX_BIN" "${ARGS[@]}")
 if command -v setsid >/dev/null 2>&1; then
-  (cd "$EXEC_WORK_DIR" && exec setsid "$CODEX_BIN" "${ARGS[@]}") < "$INPUT_SPEC_FILE" &
+  codex_command=(setsid "${codex_command[@]}")
   CODEX_PGID_IS_PID=1
 elif command -v perl >/dev/null 2>&1; then
-  (cd "$EXEC_WORK_DIR" && exec perl -MPOSIX=setsid -e 'defined POSIX::setsid() or die $!; exec @ARGV' -- "$CODEX_BIN" "${ARGS[@]}") < "$INPUT_SPEC_FILE" &
+  codex_command=(perl -MPOSIX=setsid -e 'defined POSIX::setsid() or die $!; exec @ARGV' -- "${codex_command[@]}")
   CODEX_PGID_IS_PID=1
-else
-  (cd "$EXEC_WORK_DIR" && exec "$CODEX_BIN" "${ARGS[@]}") < "$INPUT_SPEC_FILE" &
 fi
+# Keep the session leader as $! and open the FIFO even if the spec disappears.
+(cd "$EXEC_WORK_DIR" && exec "${codex_command[@]}") 2> "$STDERR_FIFO" < "$INPUT_SPEC_FILE" &
 CODEX_PID=$!
 CODEX_RECEIPT_PID=$CODEX_PID
 CODEX_STARTED=1
+timeout_deadline=0
+if (( ${#TIMEOUT_SEC} > 18 )); then
+  # Saturate the deadline before signed arithmetic can wrap.
+  timeout_deadline=9223372036854775807
+elif [[ $TIMEOUT_SEC != 0 ]]; then
+  timeout_deadline=$((SECONDS + TIMEOUT_SEC))
+fi
 finish_critical_section
+if [[ -n $ROSTER_FILE ]]; then
+  upsert_roster running - "" 0 "$GIT_DIRTY_BEFORE" "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" ||
+    echo "[CODEX-WORKER] Warning: cannot update roster: $ROSTER_FILE" >&2
+fi
 
 rc=0
+if (( timeout_deadline > 0 )); then
+  while kill -0 "$CODEX_PID" 2>/dev/null; do
+    if (( SECONDS >= timeout_deadline )); then
+      TIMED_OUT=1
+      terminate_codex_group
+      break
+    fi
+    sleep 0.2
+  done
+fi
 wait "$CODEX_PID" || rc=$?
 CODEX_PID=0
-if (( rc )); then RUN_STATUS=failed
+if (( TEE_PID > 0 )); then
+  wait "$TEE_PID" 2>/dev/null || true
+  TEE_PID=0
+fi
+if (( TIMED_OUT )); then rc=124; RUN_STATUS=timed_out
+elif (( rc )); then RUN_STATUS=failed
 elif [[ -s "$SUMMARY_FILE" ]]; then RUN_STATUS=completed
 else RUN_STATUS=completed_no_summary; fi
 run_taste_gate
