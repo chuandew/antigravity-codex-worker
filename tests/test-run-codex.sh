@@ -819,3 +819,143 @@ PS
   [[ ! -e $lock ]] || fail 'stopped PowerShell writer leaked a lock'
   echo 'ok - PowerShell process, receipt, fingerprint, ownership, rollback and write lock'
 fi
+
+# Fan-In uses only isolated repositories below $tmp.
+fan_in="${launcher%/*}/fan-in.sh"
+[[ -x $fan_in ]] || fail 'fan-in.sh is not executable'
+for option in -h --help; do
+  expect_rc 0 "$fan_in" "$option"
+  grep -Fq 'Usage: fan-in.sh' "$tmp/log" || fail 'missing fan-in usage'
+done
+expect_rc 2 "$fan_in" --bad-option
+expect_rc 2 "$fan_in" --worktree
+expect_rc 2 "$fan_in" --base-ref HEAD
+
+fan_repo="$tmp/fan target"
+new_repo "$fan_repo"
+git -C "$fan_repo" branch -m integration
+mkdir "$fan_repo/owned"
+printf 'original\n' > "$fan_repo/owned/file"
+printf '.codex-tasks/\n' > "$fan_repo/.gitignore"
+git -C "$fan_repo" add owned .gitignore
+git -C "$fan_repo" commit -qm baseline
+fan_base=$(git -C "$fan_repo" rev-parse HEAD)
+fan=("$fan_in" --work-dir "$fan_repo")
+slices=()
+for br in alpha beta gamma; do
+  git -C "$fan_repo" worktree add -qb "$br" "$tmp/$br"
+  slices+=(--worktree "$tmp/$br")
+done
+fan_wave=("${fan[@]}" --base-ref "$fan_base" "${slices[@]}")
+expect_rc 2 "${fan[@]}" "${slices[@]}"
+expect_rc 2 "${fan_wave[@]}" --check --apply
+expect_rc 2 "${fan_wave[@]}" --base-ref missing-ref
+expect_rc 2 "${fan_wave[@]}" --worktree "$fan_repo"
+ln -s "$tmp/alpha" "$tmp/alpha-link"
+expect_rc 2 "${fan_wave[@]}" --worktree "$tmp/alpha-link"
+expect_rc 1 "${fan_wave[@]}" --check
+grep -Fq 'Empty worktree' "$tmp/log" || fail 'missing empty worktree diagnostic'
+printf 'edit\n' >> "$tmp/alpha/tracked"
+rm "$tmp/alpha/owned/file"
+printf 'binary\0content\377' > "$tmp/beta/new"
+odd_name=$'file with spaces\tand\na newline'
+printf 'odd\n' > "$tmp/gamma/$odd_name"
+for br in alpha beta gamma; do
+  cp "$(git -C "$tmp/$br" rev-parse --git-dir)/index" "$tmp/$br.index"
+done
+expect_rc 0 "${fan_wave[@]}"
+expect_rc 0 "$fan_in" --cd "$fan_repo" --base-ref HEAD "${slices[@]}" --check
+expect_rc 2 "${fan_wave[@]}" --apply --patch-dir "$tmp/alpha-link/out"
+expect_rc 2 "${fan_wave[@]}" --apply --patch-dir "$fan_repo/owned"
+[[ ! -e $tmp/alpha/out ]] || fail 'export wrote inside worker'
+printf 'mine\n' > "$fan_repo/dirty"
+expect_rc 1 "${fan_wave[@]}" --apply
+[[ $(cat "$fan_repo/dirty") == mine && $(git -C "$fan_repo" status --porcelain) == '?? dirty' &&
+   ! -e $fan_repo/.codex-tasks ]] || fail 'dirty target was changed'
+rm "$fan_repo/dirty"
+expect_rc 0 "${fan_wave[@]}" --apply
+patch_files=("$fan_repo/.codex-tasks/fan-in/"*.patch)
+[[ ${#patch_files[@]} == 3 ]] || fail 'expected three exported patches'
+cmp "$tmp/alpha/tracked" "$fan_repo/tracked"
+[[ ! -e $fan_repo/owned/file ]] || fail 'tracked deletion missed'
+cmp "$tmp/beta/new" "$fan_repo/new"
+cmp "$tmp/gamma/$odd_name" "$fan_repo/$odd_name"
+[[ $(git -C "$fan_repo" rev-parse HEAD) == "$fan_base" ]] || fail 'target HEAD changed'
+git -C "$fan_repo" diff --cached --quiet || fail 'target edits still staged'
+for br in alpha beta gamma; do
+  cmp "$tmp/$br.index" "$(git -C "$tmp/$br" rev-parse --git-dir)/index"
+  git -C "$tmp/$br" diff --cached --quiet || fail "staged edits leaked to $br"
+done
+expect_rc 0 "${fan[@]}" --cleanup "${slices[@]}"
+for br in alpha beta gamma; do
+  [[ ! -e $tmp/$br && -z $(git -C "$fan_repo" branch --list "$br") ]] || fail "cleanup left $br"
+done
+echo 'ok - fan-in CLI, dirty target, patch safety, binary and unusual paths, index isolation and cleanup'
+
+fan_repo="$tmp/fan gates"
+new_repo "$fan_repo"
+git -C "$fan_repo" branch -m integration
+fan_base=$(git -C "$fan_repo" rev-parse HEAD)
+left="$tmp/left"
+right="$tmp/right"
+git -C "$fan_repo" worktree add -qb left "$left"
+git -C "$fan_repo" worktree add -qb right "$right"
+pair=("$fan_in" --cwd "$fan_repo" --base-ref "$fan_base" --worktree "$left" --worktree "$right")
+git -C "$left" mv tracked 'new name'
+printf 'overlap\n' >> "$right/tracked"
+git -C "$fan_repo" config core.ignorecase true
+printf 'one\n' > "$left/Shared file"
+printf 'two\n' > "$right/shared FILE"
+for option in --check --apply; do
+  expect_rc 1 "${pair[@]}" "$option"
+  for item in tracked 'Shared file' 'shared FILE' "$left" "$right"; do
+    grep -Fq "$item" "$tmp/log" || fail "missing overlap detail: $item"
+  done
+  [[ -z $(git -C "$fan_repo" status --porcelain -uall) ]] || fail 'overlap changed target'
+done
+git -C "$fan_repo" config core.ignorecase false
+git -C "$right" mv tracked 'new name'
+expect_rc 1 "${pair[@]}" --check
+grep -Fq 'new name' "$tmp/log" || fail 'rename destination overlap missed'
+git -C "$right" mv 'new name' tracked
+git -C "$left" mv 'new name' tracked
+expect_rc 0 "${pair[@]}" --check
+git -C "$fan_repo" config core.ignorecase true
+for option in --check --apply; do
+  expect_rc 1 "${pair[@]}" "$option"
+  grep -Fq 'shared FILE' "$tmp/log" || fail 'untracked overlap missed'
+  [[ -z $(git -C "$fan_repo" status --porcelain -uall) ]] || fail 'untracked overlap changed target'
+done
+echo 'ok - fan-in reports rename sources, destinations and case-folded untracked overlaps'
+
+# Conflict in the second patch must be detected before applying the first.
+rm "$right/shared FILE"
+printf 'divergent\n' >> "$fan_repo/tracked"
+git -C "$fan_repo" commit -qam divergent
+git -C "$left" add 'Shared file'
+cp "$(git -C "$left" rev-parse --git-dir)/index" "$tmp/left.index"
+expect_rc 1 "${pair[@]}" --apply --patch-dir "$tmp/export patches"
+grep -Fq '.patch' "$tmp/log" || fail 'missing failing patch'
+[[ -z $(git -C "$fan_repo" status --porcelain -uall) ]] || fail 'partial integration after conflict'
+cmp "$tmp/left.index" "$(git -C "$left" rev-parse --git-dir)/index"
+git -C "$left" commit -qm unauthorized
+printf 'more\n' >> "$left/tracked"
+expect_rc 1 "${pair[@]}" --check
+grep -Fq 'HEAD' "$tmp/log" || fail 'missed unauthorized commit'
+
+cleanup=("$fan_in" --workdir "$fan_repo" --cleanup --worktree "$right")
+expect_rc 2 "${cleanup[@]}" --worktree "$tmp/foreign-linked"
+expect_rc 2 "${cleanup[@]}" --worktree "$fan_repo"
+mkdir "$tmp/impostor"
+cp "$left/.git" "$tmp/impostor/.git"
+expect_rc 2 "${cleanup[@]}" --worktree "$tmp/impostor"
+for br in main master integration; do
+  if [[ $br == integration ]]; then
+    git -C "$fan_repo" worktree add -q --force "$tmp/$br" "$br"
+  else
+    git -C "$fan_repo" worktree add -qb "$br" "$tmp/$br"
+  fi
+  expect_rc 2 "${cleanup[@]}" --worktree "$tmp/$br"
+  [[ -f $tmp/$br/.git && -f $right/.git ]] || fail 'unsafe cleanup removed a worktree'
+done
+echo 'ok - fan-in conflict preflight, unauthorized commits and protected cleanup'

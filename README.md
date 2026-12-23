@@ -131,7 +131,8 @@ codex-worker/
 ├── SKILL.md                        # Orchestration & 5-stage review protocol
 ├── scripts/
 │   ├── run-codex.ps1               # Windows PowerShell headless launcher
-│   └── run-codex.sh                # macOS / Linux Bash headless launcher
+│   ├── run-codex.sh                # macOS / Linux Bash headless launcher
+│   └── fan-in.sh                   # Multi-worktree overlap check, patch Fan-In & cleanup
 ├── resources/
 │   ├── implementation-task.md      # Feature & refactoring spec template
 │   ├── bugfix-task.md              # Root-cause & surgical bugfix template
