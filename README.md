@@ -35,7 +35,7 @@ Antigravity (Gemini / Opus)           Workspace (.codex-tasks/)           OpenAI
 - **Native launchers** — Bash and PowerShell run `codex exec` directly. On macOS and Linux, both search `PATH`, then `~/.local/bin`, then the standalone Codex installation.
 - **Implementation defaults** — The skill passes `--reasoning-effort high` (`-ReasoningEffort high`) explicitly, overriding even an `xhigh` configuration for that run. Request `low`, `medium`, or `xhigh` to adjust effort, or use `--model` to select a model. Direct launcher calls inherit your configuration when flags are omitted.
 - **Summary contract** — If the spec omits `STATUS: DONE`, both launchers append the `STATUS: DONE | BLOCKED` instructions to stdin and leave the spec file unchanged.
-- **Parallel worktrees** — Run one worker in place or give each of 2, 3, or 5 workers a separate worktree. For isolated runs, pass `--work-dir <source-repo> --worktree-dir <wt> --worktree-branch <br>` so the launcher handles locking, ownership checks, rollback, and receipts.
+- **Parallel worktrees, Wave Contract & Slice Verifier** — Run one worker in place or give each of 2, 3, or 5 workers a separate worktree. For isolated runs, pass `--work-dir <source-repo> --worktree-dir <wt> --worktree-branch <br>` so the launcher handles locking, ownership checks, rollback, and receipts. Multi-slice waves can share one read-only `.codex-tasks/<wave-id>-contract.md` (SSOT frozen interfaces + disjoint ownership matrix) and delegate per-slice diff/test acceptance to independent Slice Verifier subagents (`resources/slice-verifier.md`) so raw diffs don't bloat Coordinator context.
 - **Fan-In** — Before staging or applying patches, run `git status --porcelain -uall` in every approved worktree and verify **zero overlap** across changed paths, including untracked files. Resolve overlaps and recheck before proceeding. Apply patches to the clean target, leave changes uncommitted, and run the full suite before cleanup.
 - **Early-Stop `STATUS: BLOCKED` Protocol**: Workers stop immediately and escalate contradictions, missing architectural decisions, or any out-of-scope file requirement instead of guessing; clarifications resume the same session with distinct summary receipts without consuming code-rework rounds.
 - **Structured Run Receipts & Watertight Fingerprints**: Every run past CLI validation (including setup failures, completion, errors, and bounded process-group interrupts) atomically writes `<task-id>-meta.json` with status, exit code, launcher & real Codex PIDs, duration, summary status, `git_head_before/after`, and a full working-tree fingerprint covering tracked diffs, staged diffs, `HEAD`, and untracked file contents/modes.
@@ -131,7 +131,9 @@ codex-worker/
 ├── resources/
 │   ├── implementation-task.md      # Feature & refactoring spec template
 │   ├── bugfix-task.md              # Root-cause & surgical bugfix template
-│   └── research-task.md            # Read-only audit & exploration template
+│   ├── research-task.md            # Read-only audit & exploration template
+│   ├── wave-contract.md            # SSOT shared contract & ownership matrix template
+│   └── slice-verifier.md           # Independent Stage 4 slice verifier rubric
 ├── tests/
 │   └── test-run-codex.sh           # Offline regression suite (mock codex)
 └── LICENSE                         # MIT License
