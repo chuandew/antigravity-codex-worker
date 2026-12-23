@@ -329,6 +329,7 @@ function Get-FailureReason {
         'timed_out' { return 'timeout' }
         'interrupted' { return 'interrupted' }
     }
+    if ($wsIdleTripped) { return 'ws_idle_timeout' }
     if (-not $codexStarted) {
         if ($exitCode -eq 127) { return 'codex_not_found' }
         return 'setup_error'
@@ -338,6 +339,7 @@ function Get-FailureReason {
     if ($stderr -match 'daybreak|usage policy|safety filter|content_policy|policy violation|flagged by safety') { return 'daybreak_blocked' }
     if ($stderr -match '(^|[^0-9])401([^0-9]|$)|unauthorized|invalid[\s_-]*api[\s_-]*key|authentication failed|not logged in|token expired') { return 'auth_error' }
     if ($stderr -match 'bwrap|bubblewrap|landlock|seccomp|operation not permitted.*sandbox|sandbox.*failed') { return 'sandbox_error' }
+    if ($stderr -match 'idle timeout waiting for websocket|stream disconnected|stream_idle_timeout') { return 'ws_idle_timeout' }
     if ($stderr -match 'econnrefused|econnreset|etimedout|connection refused|network error|tls handshake|502 bad gateway|503 service unavailable|504 gateway') { return 'network_error' }
     return 'nonzero_exit'
 }
@@ -431,6 +433,8 @@ $mutex = $null
 $writeLock = $null
 $proc = $null
 $timedOut = $false
+$wsIdleLimit = 2
+$wsIdleTripped = $false
 $inputStream = $null
 $errReader = $null
 $errTask = $null
@@ -445,6 +449,13 @@ $exitCode = 130
 $runStatus = 'interrupted'
 try {
     if ($TimeoutSeconds -lt 0) { throw "Invalid timeout: $TimeoutSeconds" }
+    if ($env:CODEX_MAX_WS_IDLE_RETRIES) {
+        if ($env:CODEX_MAX_WS_IDLE_RETRIES -notmatch '^[0-9]+\z') {
+            throw "Invalid CODEX_MAX_WS_IDLE_RETRIES: $env:CODEX_MAX_WS_IDLE_RETRIES"
+        }
+        $digits = $env:CODEX_MAX_WS_IDLE_RETRIES.TrimStart('0')
+        $wsIdleLimit = if (-not $digits) { 0 } elseif ($digits.Length -gt 18) { [long]::MaxValue } else { [long]$digits }
+    }
     if ($Sandbox -cnotin 'read-only', 'workspace-write', 'danger-full-access') { throw "Invalid sandbox: $Sandbox" }
     if ($ReasoningEffort -cnotin '', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra') { throw "Invalid reasoning effort: $ReasoningEffort" }
     if ($WorktreeDir -and $SkipGitCheck) { throw '-WorktreeDir conflicts with -SkipGitCheck' }
@@ -664,11 +675,22 @@ try {
     $write = $inputStream.WriteAsync($bytes, 0, $bytes.Length)
     # Pump stderr during both stdin delivery and execution. Either pipe can fill first.
     while (-not $proc.HasExited) {
+        $previousRead = $errTask
         Drain-Stderr
         if ($TimeoutSeconds -gt 0 -and $runTimer.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
             $timedOut = $true
             Stop-CodexProcess $proc
             break
+        }
+        # Drain-Stderr replaces the read task on progress, even when the tail is full.
+        if ($wsIdleLimit -gt 0 -and $previousRead -ne $errTask) {
+            $wsHits = [regex]::Matches($stderrTail.ToString(), '(?i)idle timeout waiting for websocket|stream_idle_timeout').Count
+            if ($wsHits -ge $wsIdleLimit) {
+                $wsIdleTripped = $true
+                [Console]::Error.WriteLine("[CODEX-WORKER] Early-stop: detected $wsHits WebSocket idle timeout reconnects (limit $wsIdleLimit); preserving worktree for --resume-last --reasoning-effort medium")
+                Stop-CodexProcess $proc
+                break
+            }
         }
         if ($write -and $write.IsCompleted) {
             $write.GetAwaiter().GetResult()
@@ -680,7 +702,7 @@ try {
         if ($errTask) { [void]$errTask.Wait($pollMs) }
         else { [void]$proc.WaitForExit($pollMs) }
     }
-    if (-not $timedOut) {
+    if (-not $timedOut -and -not $wsIdleTripped) {
         $exitCode = $proc.ExitCode
         $runStatus = if ($exitCode -ne 0) { 'failed' } elseif ((Get-SummaryStatus $SummaryFile) -eq 'NONE') { 'completed_no_summary' } else { 'completed' }
     }
@@ -690,7 +712,7 @@ try {
 } catch {
     [Console]::Error.WriteLine("[CODEX-WORKER] $($_.Exception.Message)")
     $runStatus = 'failed'
-    if ($codexStarted -and -not $timedOut) {
+    if ($codexStarted -and -not $timedOut -and -not $wsIdleTripped) {
         # A broken stdin pipe can precede the child's diagnostic and real exit code.
         $deadline = $runTimer.ElapsedMilliseconds + 1000
         while (-not $proc.HasExited -and $runTimer.ElapsedMilliseconds -lt $deadline) {
@@ -704,6 +726,9 @@ try {
         if ($timedOut) {
             $exitCode = 124
             $runStatus = 'timed_out'
+        } elseif ($wsIdleTripped) {
+            $exitCode = 124
+            $runStatus = 'failed'
         }
         if ($proc) {
             try { Stop-CodexProcess $proc }

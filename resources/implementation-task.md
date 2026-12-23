@@ -13,7 +13,7 @@
   - In the target repository or current worktree, do NOT run `git commit`, `git push`, `git reset --hard`, `git checkout --`, or create/remove Git worktrees or branches. Leave all edits unstaged for review. You may run test suites that create isolated, temporary Git fixtures under `/tmp` or the system temp directory.
   - Do NOT touch `.codex-tasks/`.
   - **Early-Stop on Blockers (`STATUS: BLOCKED`)**:
-    - Do NOT guess or hack around a real blocker. Stop immediately and report `STATUS: BLOCKED` if: (a) a spec assumption contradicts the actual codebase, (b) an unresolved design/semantic choice with multiple valid options is not decided here, or (c) finishing requires editing files outside the allowed scope above.
+    - Do NOT guess or hack around a real blocker. Stop immediately and report `STATUS: BLOCKED` if: (a) a spec assumption contradicts the actual codebase, (b) an unresolved design/semantic choice with multiple valid options is not decided here, or (c) finishing requires editing files outside the allowed scope above. If all authorized files and new targeted tests are 100% complete and only deferred post-Fan-In wiring or out-of-scope legacy test assertions remain, explicitly mark `Blocker Type: Scope-Complete (Post-Fan-In Wiring Only)` with exact `path:line` items so the Coordinator can Fan-In directly.
   - **Systems Code Taste & Craft**: Follow the SSOT code-taste & concurrency gates (auto-injected by the launcher when configured): preserve SSOT and RAII ownership, validate untrusted boundaries/overflows strictly, keep control flow flat (Rule of Three), and write honest public-contract tests without white-box hooks.
 
 ## 3. Architectural Design & Implementation Plan

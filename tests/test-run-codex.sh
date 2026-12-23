@@ -9,6 +9,7 @@ tmp=$(pwd -P)
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
 export XDG_CONFIG_HOME="$tmp/empty-xdg"
 unset CODEX_WORKER_CONFIG CODEX_TASTE_RULE_FILE CODEX_TASTE_GATE_BIN CODEX_TASTE_RULES_DISABLE CODEX_TASTE_GATE_DISABLE
+unset CODEX_MAX_WS_IDLE_RETRIES
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
 export GIT_AUTHOR_NAME=worker GIT_AUTHOR_EMAIL=worker@example.invalid
 export GIT_COMMITTER_NAME=$GIT_AUTHOR_NAME GIT_COMMITTER_EMAIL=$GIT_AUTHOR_EMAIL
@@ -85,10 +86,14 @@ case ${ACTION:-noop} in
   link) ln -sfn beta "$FILENAME" ;;
   commit) printf 'commit\n' >> tracked; git add tracked; git commit -qm mock ;;
   hold) echo ready > "$READY"; for ((i=0;i<200;i++)); do [[ ! -f $RELEASE ]] || break; sleep 0.05; done ;;
-  sleep)
+  recover) sleep 1.2 ;;
+  sleep|ws-idle)
     printf 'partial edit\n' > partial
     sleep 30 &
     echo "$$ $!" > "$READY"
+    if [[ $ACTION == ws-idle ]]; then
+      printf '%s\n' 'idle timeout waiting for websocket' 'Idle timeout waiting for WebSocket' >&2
+    fi
     wait
     ;;
   signal)
@@ -271,6 +276,9 @@ done
 for value in -1 bogus 1.5 ""; do
   expect_rc 2 "${run[@]}" "${worktree[@]}" --timeout "$value"
 done
+CODEX_MAX_WS_IDLE_RETRIES=abc expect_rc 2 "${run[@]}" "${worktree[@]}"
+grep -Fq 'Invalid CODEX_MAX_WS_IDLE_RETRIES: abc' "$tmp/log" || fail 'missing retry limit error'
+[[ $(cat "$meta") == "$saved_meta" && ! -e $wt ]] || fail 'invalid retry limit reached setup'
 ln -s "$tmp/missing-roster" "$tmp/roster-link"
 ln "$spec" "$tmp/spec-hardlink"
 mkfifo "$tmp/roster-pipe"
@@ -425,10 +433,25 @@ check_failure 'sandbox failed (401)' auth_error
 check_failure 'Invalid-API_key' auth_error
 check_failure 'TLS handshake: Operation not permitted inside sandbox' sandbox_error
 check_failure 'BWrap: network error' sandbox_error
+check_failure 'BWrap: stream disconnected' sandbox_error
+check_failure 'Idle timeout waiting for WebSocket: ECONNRESET' ws_idle_timeout
+check_failure 'network error: STREAM DISCONNECTED' ws_idle_timeout
+CODEX_MAX_WS_IDLE_RETRIES=0 check_failure 'stream_idle_timeout' ws_idle_timeout
 check_failure 'port 14012: ECONNRESET' network_error
 check_failure '503 Service Unavailable' network_error
 check_failure 'pid 1429 port 4010 offset 42900 errno 1401' nonzero_exit
 echo 'ok - stderr classification, priority, case folding and HTTP code boundaries'
+
+check_ws_recovery() {
+  ACTION=recover STDERR_MSG=$'stream disconnected\nidle timeout waiting for websocket' expect_rc 0 "$@"
+  receipt 'r["status"] == "completed" and r["failure_reason"] == ""'
+  CODEX_MAX_WS_IDLE_RETRIES=0 ACTION=recover STDERR_MSG=$'stream_idle_timeout\nstream_idle_timeout' expect_rc 0 "$@"
+  receipt 'r["status"] == "completed" and r["failure_reason"] == ""'
+  CODEX_MAX_WS_IDLE_RETRIES=001 ACTION=recover STDERR_MSG=STREAM_IDLE_TIMEOUT expect_rc 124 "$@"
+  receipt 'r["status"] == "failed" and r["exit_code"] == 124 and r["failure_reason"] == "ws_idle_timeout"'
+}
+check_ws_recovery "${run[@]}" --skip-git-check
+echo 'ok - single idle hit, generic disconnect, disabled breaker and custom retry limit'
 
 ACTION=hold READY="$tmp/live-ready" RELEASE="$tmp/live-release" STDERR_MSG='live stderr' \
   "${run[@]}" --skip-git-check --timeout-sec 008 --roster-file "$tmp/live.tsv" > "$tmp/live.log" 2> "$tmp/live.err" &
@@ -556,6 +579,20 @@ check_capture_cleanup "$tmp/timeout-tee"
 check_roster "$roster" "$meta"
 echo 'ok - timeout kills process group, preserves partial worktree edits and publishes receipt and roster'
 
+start=$SECONDS
+TMPDIR="$tmp/tdir" TEE_PID_FILE="$tmp/ws-tee" READY="$tmp/ws-ready" ACTION=ws-idle STDERR_MSG='HTTP 429' \
+  expect_rc 124 "${run[@]}" --worktree-dir "$tmp/ws" --worktree-branch ws --roster-file "$roster"
+(( SECONDS - start < 10 )) || fail 'WebSocket breaker exceeded termination bound'
+grep -Fq 'Early-stop: detected 2 WebSocket idle timeout reconnects (limit 2)' "$tmp/log" || fail 'missing early-stop warning'
+read -r parent child < "$tmp/ws-ready"
+receipt "r['status'] == 'failed' and r['exit_code'] == 124 and r['timeout_sec'] == 0 and r['failure_reason'] == 'ws_idle_timeout' and r['codex_pid'] == $parent"
+receipt 'r["worktree_created"] and r["git_state_changed"] and r["git_dirty_after"] == 1'
+[[ $(cat "$tmp/ws/partial") == 'partial edit' && $(git -C "$tmp/ws" branch --show-current) == ws ]] || fail 'WebSocket breaker lost worktree or edits'
+check_stopped "$parent" "$child"
+check_capture_cleanup "$tmp/ws-tee"
+check_roster "$roster" "$meta"
+echo 'ok - WebSocket breaker kills process group, preserves edits and overrides earlier stderr in receipt and roster'
+
 busy="$tmp/busy.tsv"
 mkdir "$busy.lock"
 echo "$$" > "$busy.lock/pid"
@@ -677,8 +714,12 @@ assert re.search(r"\[Alias\('Timeout'\)\]\s*\[int\]\s*\$TimeoutSeconds\s*=\s*0\b
 assert re.search(r'\[string\]\s*\$RosterFile\s*=\s*""', params)
 for field in ('timeout_sec', 'failure_reason'):
     assert re.search(r'(?m)^\s*' + field + r'\s*=', script), field
+assert script.index('$env:CODEX_MAX_WS_IDLE_RETRIES') < script.index('$metaReady = $true')
+assert "if ($wsIdleTripped) { return 'ws_idle_timeout' }" in script
+assert script.index("'idle timeout waiting for websocket|stream disconnected|stream_idle_timeout'") < script.index("return 'network_error'")
+assert "'(?i)idle timeout waiting for websocket|stream_idle_timeout'" in script
 PY
-  echo 'ok - PowerShell timeout alias, roster parameter and receipt fields'
+  echo 'ok - PowerShell timeout alias, roster parameter, receipt fields and WebSocket breaker parity'
 fi
 
 if command -v pwsh >/dev/null 2>&1 && [[ $(uname -s) != *NT* ]]; then
@@ -690,6 +731,7 @@ if command -v pwsh >/dev/null 2>&1 && [[ $(uname -s) != *NT* ]]; then
   pslauncher=("${pscommand[@]}" -WorkDir "$repo")
   psbase=("${pslauncher[@]}" -SpecFile "$spec")
   psrun=("${psbase[@]}" -SummaryFile "$summary")
+  check_ws_recovery "${psrun[@]}" -SkipGitCheck
   check_summary_headers "${psrun[@]}"
   echo 'ok - PowerShell summary parser'
   check_passthrough "${psrun[@]}"

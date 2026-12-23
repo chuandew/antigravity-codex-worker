@@ -23,7 +23,7 @@
   - In the target repository or current worktree, do NOT run `git commit`, `git push`, `git reset --hard`, `git checkout --`, or create/remove Git worktrees or branches. Leave all edits unstaged for review. You may run test suites that create isolated, temporary Git fixtures under `/tmp` or the system temp directory.
   - Do NOT touch `.codex-tasks/`.
   - **Early-Stop on Blockers (`STATUS: BLOCKED`)**:
-    - Do NOT guess or apply a speculative workaround. Stop immediately and report `STATUS: BLOCKED` if: (a) reproduction fails or the true root cause contradicts the spec's scope/assumptions, (b) fixing the bug requires an unresolved API/behavioral trade-off, or (c) the fix requires touching files outside the allowed scope above.
+    - Do NOT guess or apply a speculative workaround. Stop immediately and report `STATUS: BLOCKED` if: (a) reproduction fails or the true root cause contradicts the spec's scope/assumptions, (b) fixing the bug requires an unresolved API/behavioral trade-off, or (c) the fix requires touching files outside the allowed scope above. If all authorized files and new regression tests pass and only deferred post-Fan-In wiring or out-of-scope legacy test assertions remain, explicitly mark `Blocker Type: Scope-Complete (Post-Fan-In Wiring Only)` with exact `path:line` items.
   - **Systems Code Taste & Craft**: Follow the SSOT code-taste & concurrency gates (auto-injected by the launcher when configured): preserve SSOT and RAII ownership, validate untrusted boundaries/overflows strictly, keep control flow flat (Rule of Three), and write honest public-contract tests without white-box hooks.
 
 ## 3. Fix Plan

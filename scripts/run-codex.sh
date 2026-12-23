@@ -7,6 +7,7 @@ SPEC_FILE=""
 SUMMARY_FILE=""
 META_FILE=""
 TIMEOUT_SEC=0
+WS_IDLE_LIMIT=${CODEX_MAX_WS_IDLE_RETRIES:-2}
 ROSTER_FILE=""
 WORK_DIR="$(pwd -P)"
 WORKTREE_DIR=""
@@ -80,9 +81,14 @@ done
 
 [[ -n "$SPEC_FILE" && -n "$SUMMARY_FILE" ]] || die "--spec-file and --summary-file are required"
 [[ $TIMEOUT_SEC =~ ^[0-9]+$ ]] || die "Invalid timeout: $TIMEOUT_SEC"
+[[ $WS_IDLE_LIMIT =~ ^[0-9]+$ ]] || die "Invalid CODEX_MAX_WS_IDLE_RETRIES: $WS_IDLE_LIMIT"
 # Leading zeroes are invalid in JSON and select octal in Bash arithmetic.
 TIMEOUT_SEC=${TIMEOUT_SEC#"${TIMEOUT_SEC%%[!0]*}"}
 TIMEOUT_SEC=${TIMEOUT_SEC:-0}
+WS_IDLE_LIMIT=${WS_IDLE_LIMIT#"${WS_IDLE_LIMIT%%[!0]*}"}
+WS_IDLE_LIMIT=${WS_IDLE_LIMIT:-0}
+# An unreachable limit must not wrap to a small retry count.
+if (( ${#WS_IDLE_LIMIT} > 18 )); then WS_IDLE_LIMIT=9223372036854775807; fi
 case "$SANDBOX" in read-only|workspace-write|danger-full-access) ;; *) die "Invalid sandbox: $SANDBOX" ;; esac
 case "$REASONING_EFFORT" in ''|minimal|low|medium|high|xhigh|max|ultra) ;; *) die "Invalid reasoning effort: $REASONING_EFFORT" ;; esac
 [[ -z "$WORKTREE_DIR" || $SKIP_GIT_CHECK == 0 ]] || die "--worktree-dir conflicts with --skip-git-check"
@@ -282,6 +288,7 @@ STDERR_FIFO=""
 STDERR_TMP=""
 TEE_PID=0
 TIMED_OUT=0
+WS_IDLE_TRIPPED=0
 SPEC_STDIN_TMP=""
 META_READY=0
 CODEX_STARTED=0
@@ -471,7 +478,9 @@ classify_failure_reason() {
     timed_out) FAILURE_REASON=timeout ;;
     interrupted) FAILURE_REASON=interrupted ;;
     failed)
-      if (( ! CODEX_STARTED )); then
+      if (( WS_IDLE_TRIPPED )); then
+        FAILURE_REASON=ws_idle_timeout
+      elif (( ! CODEX_STARTED )); then
         if (( EXIT_CODE == 127 )); then FAILURE_REASON=codex_not_found
         else FAILURE_REASON=setup_error; fi
       elif grep -Eiq '(^|[^0-9])429([^0-9]|$)|rate[[:space:]_-]*limit|too many requests|quota exceeded|insufficient_quota' "$STDERR_TMP"; then
@@ -482,6 +491,8 @@ classify_failure_reason() {
         FAILURE_REASON=auth_error
       elif grep -Eiq 'bwrap|bubblewrap|landlock|seccomp|operation not permitted.*sandbox|sandbox.*failed' "$STDERR_TMP"; then
         FAILURE_REASON=sandbox_error
+      elif grep -Eiq 'idle timeout waiting for websocket|stream disconnected|stream_idle_timeout' "$STDERR_TMP"; then
+        FAILURE_REASON=ws_idle_timeout
       elif grep -Eiq 'econnrefused|econnreset|etimedout|connection refused|network error|tls handshake|502 bad gateway|503 service unavailable|504 gateway' "$STDERR_TMP"; then
         FAILURE_REASON=network_error
       else FAILURE_REASON=nonzero_exit; fi ;;
@@ -870,12 +881,23 @@ if [[ -n $ROSTER_FILE ]]; then
 fi
 
 rc=0
-if (( timeout_deadline > 0 )); then
+if (( timeout_deadline > 0 || WS_IDLE_LIMIT > 0 )); then
+  last_ws_check=-1
   while kill -0 "$CODEX_PID" 2>/dev/null; do
-    if (( SECONDS >= timeout_deadline )); then
+    if (( timeout_deadline > 0 && SECONDS >= timeout_deadline )); then
       TIMED_OUT=1
       terminate_codex_group
       break
+    fi
+    if (( WS_IDLE_LIMIT > 0 && SECONDS > last_ws_check )) && [[ -s $STDERR_TMP ]]; then
+      last_ws_check=$SECONDS
+      ws_hits=$(grep -Eic 'idle timeout waiting for websocket|stream_idle_timeout' "$STDERR_TMP" 2>/dev/null || true)
+      if (( ws_hits >= WS_IDLE_LIMIT )); then
+        WS_IDLE_TRIPPED=1
+        echo "[CODEX-WORKER] Early-stop: detected $ws_hits WebSocket idle timeout reconnects (limit $WS_IDLE_LIMIT); preserving worktree for --resume-last --reasoning-effort medium" >&2
+        terminate_codex_group
+        break
+      fi
     fi
     sleep 0.2
   done
@@ -887,6 +909,7 @@ if (( TEE_PID > 0 )); then
   TEE_PID=0
 fi
 if (( TIMED_OUT )); then rc=124; RUN_STATUS=timed_out
+elif (( WS_IDLE_TRIPPED )); then rc=124; RUN_STATUS=failed
 elif (( rc )); then RUN_STATUS=failed
 elif [[ -s "$SUMMARY_FILE" ]]; then RUN_STATUS=completed
 else RUN_STATUS=completed_no_summary; fi
