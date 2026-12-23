@@ -92,7 +92,7 @@ case ${ACTION:-noop} in
     sleep 30 &
     echo "$$ $!" > "$READY"
     if [[ $ACTION == ws-idle ]]; then
-      printf '%s\n' 'idle timeout waiting for websocket' 'Idle timeout waiting for WebSocket' >&2
+      printf '%s\n' 'Reconnecting... 1/5 (idle timeout waiting for websocket)' 'Reconnecting... 2/5 (Idle timeout waiting for WebSocket)' >&2
     fi
     wait
     ;;
@@ -443,11 +443,14 @@ check_failure 'pid 1429 port 4010 offset 42900 errno 1401' nonzero_exit
 echo 'ok - stderr classification, priority, case folding and HTTP code boundaries'
 
 check_ws_recovery() {
-  ACTION=recover STDERR_MSG=$'stream disconnected\nidle timeout waiting for websocket' expect_rc 0 "$@"
+  # Echoed prompt text mentioning WebSocket timeouts must NOT trip the live breaker.
+  ACTION=recover STDERR_MSG=$'user\nidle timeout waiting for websocket\nstream_idle_timeout\nidle timeout waiting for websocket' expect_rc 0 "$@"
   receipt 'r["status"] == "completed" and r["failure_reason"] == ""'
-  CODEX_MAX_WS_IDLE_RETRIES=0 ACTION=recover STDERR_MSG=$'stream_idle_timeout\nstream_idle_timeout' expect_rc 0 "$@"
+  ACTION=recover STDERR_MSG=$'ERROR: stream disconnected\nReconnecting... 1/5 (idle timeout waiting for websocket)' expect_rc 0 "$@"
   receipt 'r["status"] == "completed" and r["failure_reason"] == ""'
-  CODEX_MAX_WS_IDLE_RETRIES=001 ACTION=recover STDERR_MSG=STREAM_IDLE_TIMEOUT expect_rc 124 "$@"
+  CODEX_MAX_WS_IDLE_RETRIES=0 ACTION=recover STDERR_MSG=$'ERROR: stream_idle_timeout\nERROR: stream_idle_timeout' expect_rc 0 "$@"
+  receipt 'r["status"] == "completed" and r["failure_reason"] == ""'
+  CODEX_MAX_WS_IDLE_RETRIES=001 ACTION=recover STDERR_MSG='ERROR: STREAM_IDLE_TIMEOUT' expect_rc 124 "$@"
   receipt 'r["status"] == "failed" and r["exit_code"] == 124 and r["failure_reason"] == "ws_idle_timeout"'
 }
 check_ws_recovery "${run[@]}" --skip-git-check
@@ -717,7 +720,7 @@ for field in ('timeout_sec', 'failure_reason'):
 assert script.index('$env:CODEX_MAX_WS_IDLE_RETRIES') < script.index('$metaReady = $true')
 assert "if ($wsIdleTripped) { return 'ws_idle_timeout' }" in script
 assert script.index("'idle timeout waiting for websocket|stream disconnected|stream_idle_timeout'") < script.index("return 'network_error'")
-assert "'(?i)idle timeout waiting for websocket|stream_idle_timeout'" in script
+assert r"'(?im)^(Reconnecting\.\.\.|ERROR:)[^\r\n]*(idle timeout waiting for websocket|stream_idle_timeout)'" in script
 PY
   echo 'ok - PowerShell timeout alias, roster parameter, receipt fields and WebSocket breaker parity'
 fi

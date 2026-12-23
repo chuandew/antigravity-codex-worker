@@ -891,7 +891,7 @@ if (( timeout_deadline > 0 || WS_IDLE_LIMIT > 0 )); then
     fi
     if (( WS_IDLE_LIMIT > 0 && SECONDS > last_ws_check )) && [[ -s $STDERR_TMP ]]; then
       last_ws_check=$SECONDS
-      ws_hits=$(grep -Eic 'idle timeout waiting for websocket|stream_idle_timeout' "$STDERR_TMP" 2>/dev/null || true)
+      ws_hits=$(grep -Eic '^(Reconnecting\.\.\.|ERROR:).*(idle timeout waiting for websocket|stream_idle_timeout)' "$STDERR_TMP" 2>/dev/null || true)
       if (( ws_hits >= WS_IDLE_LIMIT )); then
         WS_IDLE_TRIPPED=1
         echo "[CODEX-WORKER] Early-stop: detected $ws_hits WebSocket idle timeout reconnects (limit $WS_IDLE_LIMIT); preserving worktree for --resume-last --reasoning-effort medium" >&2

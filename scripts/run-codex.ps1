@@ -684,7 +684,7 @@ try {
         }
         # Drain-Stderr replaces the read task on progress, even when the tail is full.
         if ($wsIdleLimit -gt 0 -and $previousRead -ne $errTask) {
-            $wsHits = [regex]::Matches($stderrTail.ToString(), '(?i)idle timeout waiting for websocket|stream_idle_timeout').Count
+            $wsHits = [regex]::Matches($stderrTail.ToString(), '(?im)^(Reconnecting\.\.\.|ERROR:)[^\r\n]*(idle timeout waiting for websocket|stream_idle_timeout)').Count
             if ($wsHits -ge $wsIdleLimit) {
                 $wsIdleTripped = $true
                 [Console]::Error.WriteLine("[CODEX-WORKER] Early-stop: detected $wsHits WebSocket idle timeout reconnects (limit $wsIdleLimit); preserving worktree for --resume-last --reasoning-effort medium")
